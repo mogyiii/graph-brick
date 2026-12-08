@@ -242,3 +242,11 @@ def test_context_includes_relevant_dependents(s):
 def test_hungarian_rules_only_for_accented_words():
     assert query_prefixes("játékosok")[0][0] == "jatekos"
     assert query_prefixes("combat target") == [("comba", "comb"), ("targe", "targ")]
+
+
+def test_weak_match_warning(s):
+    wall(s)
+    assert "WEAK MATCH" not in s.get_context("auth flow jwt")
+    weak = s.get_context("tcp horse breeding stable saddle")
+    assert "WEAK MATCH" in weak and "(tcp," in weak
+    assert "WEAK MATCH" not in s.get_context("jwt")  # an id is never weak

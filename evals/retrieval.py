@@ -60,6 +60,7 @@ def evaluate(store: BrickStore, questions: list[dict], budget: int) -> list[dict
             "full": sum(r in full for r in relevant) / n,
             "seen": sum(r in named for r in relevant) / n,
             "chars": len(ctx),
+            "weak": "WEAK MATCH" in ctx or ctx.startswith("Nothing found"),
             "top_hits": hits,
             "missing_ids": missing,
         })
@@ -96,7 +97,7 @@ def main() -> int:
 
     print(f"{'id':5} {'category':12} {'hit@1':5} {'rec@5':>5} {'full':>5} {'seen':>5} {'chars':>6}")
     for r in rows:
-        mark = "" if r["in_graph"] else "  (not in graph)"
+        mark = ("" if r["in_graph"] else "  (not in graph)") + ("  [weak]" if r["weak"] else "")
         print(f"{r['id']:5} {r['category'][:12]:12} {'yes' if r['hit@1'] else '-':5} "
               f"{r['recall@5']:5.2f} {r['full']:5.2f} {r['seen']:5.2f} {r['chars']:6}{mark}")
         if a.verbose:
@@ -107,6 +108,9 @@ def main() -> int:
     in_graph = [r for r in rows if r["in_graph"]]
     s = summary(in_graph)
     print(f"\nSUMMARY (in-graph, budget {a.budget}): " + "  ".join(f"{k}={v}" for k, v in s.items()))
+    out = [r for r in rows if not r["in_graph"]]
+    print(f"WEAK MATCH / Nothing found: not-in-graph {sum(r['weak'] for r in out)}/{len(out)} flagged (good), "
+          f"in-graph {sum(r['weak'] for r in in_graph)}/{len(in_graph)} flagged (false alarms)")
     if a.json:
         Path(a.json).write_text(json.dumps({"budget": a.budget, "summary": s, "rows": rows},
                                            ensure_ascii=False, indent=1), encoding="utf-8")

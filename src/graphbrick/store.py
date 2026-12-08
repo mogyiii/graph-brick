@@ -42,6 +42,7 @@ OMITTED_RESERVE = 160    # room kept for the "Not shown" line
 USER_MIN_REL = 0.3       # a brick building on a target joins the context if it matches the topic this well
 MIN_TERM_WEIGHT = 0.05   # floor for the IDF weight of a very common query word
 SEED_RATIO = 0.75        # free-text targets: hits scoring at least this share of the best
+WEAK_MATCH = 0.35        # best hit covers less of the query weight than this -> warn: maybe not in the graph
 TRUNCATED = " …[truncated; get_brick for the rest]"
 
 # Words that carry no topic in a question (Hungarian and English, accents folded).
@@ -257,6 +258,7 @@ class BrickStore:
         self.db_path = str(db_path)
         self.root = Path(root) if root else Path.cwd()
         self._lock = threading.RLock()
+        self.match_strength: float | None = None  # see resolve()
         self.last_ids: list[str] | None = None  # bricks the last read call returned, for the usage log
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
@@ -484,8 +486,11 @@ class BrickStore:
                              "snippet": r["snippet"], "covered": covered,
                              "terms": matched(terms, words), "_rank": r["rank"]})
         hits.sort(key=lambda h: (-h["covered"], h["_rank"], h["id"]))
+        total = sum(w for w, _ in weights) or 1.0
         for h in hits:
             del h["_rank"]
+            # Share of the query's weight the hit covers; above 1 with title matches.
+            h["strength"] = h["covered"] / total
         return hits[:limit], len(terms)
 
     def _term_weights(self, terms: list[tuple[str, str]], rows=None) -> Weights:
@@ -509,6 +514,7 @@ class BrickStore:
         hits, n = self._search_scored(query, limit)
         for h in hits:
             h["score"] = round(h.pop("covered"), 2)
+            h["strength"] = round(h["strength"], 2)
             h["matched"] = f"{h.pop('terms')}/{n} terms"
         self.last_ids = [h["id"] for h in hits]
         return hits
@@ -556,11 +562,13 @@ class BrickStore:
 
     def resolve(self, target: str, max_seeds: int = 3) -> list[str]:
         """A brick id as is; for free text, the hits that cover the most query terms."""
+        self.match_strength = None
         if self._exists(target):
             return [target]
         hits, _ = self._search_scored(target, limit=10)
         if not hits:
             return []
+        self.match_strength = hits[0]["strength"]
         best = hits[0]["covered"]
         return [h["id"] for h in hits if h["covered"] >= SEED_RATIO * best][:max_seeds]
 
@@ -644,6 +652,10 @@ class BrickStore:
 
         header = (f"# Context for: {target}\n"
                   f"{len(dist)} bricks (depth <= {depth}); full text for the most relevant, foundations first.")
+        strength = self.match_strength
+        if strength is not None and strength < WEAK_MATCH:
+            header += (f"\nWEAK MATCH: the best brick covers only {strength:.0%} of the query. The answer"
+                       " is probably not in the graph: say so rather than guess, or search other words.")
         ranked = sorted(dist, key=priority)
         blocks: dict[str, str] = {}
         used = len(header)

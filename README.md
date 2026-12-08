@@ -32,6 +32,10 @@ Ezért a szerver utasításai azt kérik az AI-tól, hogy a téglákat tömör, 
 A Geldar-gráfon mérve (48 kérdés, `evals/retrieval.py`) az átfogalmazott kérdéseknél így a hit@1
 0,38-ról 0,90-re, a recall@5 0,67-ről 0,98-ra nőtt a magyar téglákhoz és nyers kérdésekhez képest.
 
+**Gyenge találat:** ha a legjobb tégla a kérdés súlyának kevesebb mint 35%-át fedi le, a `get_context`
+`WEAK MATCH` figyelmeztetéssel kezdődik: a válasz valószínűleg nincs a gráfban, az AI ezt mondja ki,
+ne találgasson. A Geldar-kérdéseken 3 nem lefedett kérdésből 2-t jelez, 45 lefedettből 1-et.
+
 **Mérés:** `evals/retrieval.py --db ... --questions ...` kérdéssoron méri a keresést (hit@1,
 recall@5, és hogy a `get_context` teljes szöveggel adja-e a releváns téglákat). Egy kérdéshez
 `query` mezőben megadható az a keresőszöveg, amelyet egy LLM küldene.

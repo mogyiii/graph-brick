@@ -41,6 +41,9 @@ How to use it well:
   log. Why: ..."). Use the words a reader would search for.
 - Prefer updating an existing brick (same id) over creating a near-duplicate;
   search() first.
+- If get_context starts with WEAK MATCH, the graph probably does not hold the
+  answer: try other keywords once, then say it is not documented; do not
+  answer from loosely related bricks.
 - If get_context flags a brick as OUTDATED or SOURCE CHANGED, verify it against
   the source and update it.
 
