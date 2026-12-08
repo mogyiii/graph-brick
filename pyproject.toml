@@ -8,6 +8,7 @@ dependencies = ["mcp>=2.3,<3"]
 
 [project.scripts]
 graphbrick = "graphbrick.server:main"
+graphbrick-stale = "graphbrick.hooks:main"
 
 [dependency-groups]
 dev = ["pytest>=8"]

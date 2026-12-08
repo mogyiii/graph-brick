@@ -75,6 +75,35 @@ claude mcp add graphbrick -e GRAPHBRICK_DB=.graphbrick/graphbrick.db -- uv --dir
 A relatív `GRAPHBRICK_DB` útvonal a szerver indítási mappájához képest értendő. A `source`
 útvonalak az adatbázis mappájához képest oldódnak fel, ez a `GRAPHBRICK_ROOT` változóval felülírható.
 
+## Elavult téglák jelzése munkamenet elején
+
+A `graphbrick-stale` parancs Claude Code SessionStart hookként futtatható. Ha egy tégla
+forrásfájlja megváltozott vagy eltűnt, a listát a munkamenet elején Claude kontextusába teszi,
+azzal az utasítással, hogy ellenőrizze és javítsa (vagy erősítse meg) a téglát. Ha nincs elavult
+tégla, semmit nem ír ki; hiba esetén is csendben 0-val lép ki, sosem akasztja meg a munkamenetet.
+
+A projekt `.claude/settings.json` fájljába:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv --directory D:/Projects/graphbrick run graphbrick-stale --db D:/Projects/sajat-projekt/.graphbrick/graphbrick.db --root D:/Projects/sajat-projekt",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+A `--db` és `--root` helyett a `GRAPHBRICK_DB` és `GRAPHBRICK_ROOT` változók is használhatók.
+
 ## Bekötés Claude Desktopba (vagy más MCP kliensbe)
 
 `claude_desktop_config.json`:
@@ -111,4 +140,3 @@ npx @modelcontextprotocol/inspector uv --directory D:/Projects/graphbrick run gr
 - Token-mérés: ugyanazok a feladatok graphbrickkel és nélküle.
 - Vektoros keresés a belépési pont megtalálására (hibrid keresés).
 - Importáló: Markdown dokumentációból téglajavaslatok, emberi jóváhagyással.
-- Git hook, ami commit után lefuttatja a `check_stale`-t.
