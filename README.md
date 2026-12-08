@@ -1,0 +1,92 @@
+# graphbrick
+
+Rétegzett tudásgráf LLM-eknek, MCP szerveren keresztül.
+
+A tudás kis, önálló **téglákban** (brick) tárolódik: egy fogalom, egy API, egy döntés, egy szabály.
+A téglák típusos élekkel kapcsolódnak. A `builds_on` és a `part_of` élek körmentes „falat” alkotnak:
+minden tégla az előfeltételeire épül. Így az AI nem fájlokat túr, hanem lekérdezi a témához
+**minimálisan szükséges** téglákat, alulról felfelé sorba rendezve, egy karakterkereten belül.
+
+```
+get_context("auth flow")
+  → TCP → HTTP → JWT, Sessions → Auth flow [TARGET]
+```
+
+## Eszközök (MCP tools)
+
+| Eszköz | Mire jó |
+|---|---|
+| `get_context(topic, depth, max_chars)` | A fő lekérdezés: a téma és az előfeltételei, alapoktól felfelé. A kereten túli téglák csak címmel jelennek meg. |
+| `search(query)` | Teljes szöveges keresés (FTS5, ékezetfüggetlen). |
+| `get_brick(id)` | Egy tégla teljes tartalma a be- és kimenő éleivel. |
+| `add_brick(...)` | Új tégla, vagy meglévő frissítése (azonos `id` esetén). Rögtön megadhatók a `builds_on` / `part_of` kapcsolatok. |
+| `link` / `unlink` | Élek kezelése. Ciklust okozó strukturális élt a szerver elutasít. |
+| `impact(id)` | Mely téglák épülnek erre közvetlenül vagy közvetve, vagyis mit kell újranézni, ha ez változik. |
+| `overview()` | Méret, típusok, alaptéglák, címkék: gyors tájékozódás az AI-nak. |
+| `list_bricks`, `check_stale`, `delete_brick` | Listázás, elavulás-ellenőrzés, törlés. |
+
+**Éltípusok:** `builds_on`, `part_of`, `example_of`, `supersedes`, `contradicts`, `related`.
+
+**Elavulásjelzés:** ha egy tégla `source` mezője helyi fájlra mutat (pl. `src/auth.py:40`),
+a szerver eltárolja a fájl ujjlenyomatát. Ha a fájl később megváltozik, a `get_context`
+`SOURCE CHANGED` jelzést tesz a téglára. Ha egy téglát egy másik `supersedes` éllel felvált,
+`OUTDATED` jelzést kap.
+
+## Telepítés
+
+Kell hozzá a [uv](https://docs.astral.sh/uv/).
+
+```powershell
+cd D:\Projects\graphbrick
+uv sync
+uv run pytest
+```
+
+## Bekötés Claude Code-ba
+
+Projektenként külön adatbázissal (a parancsot a projekt mappájában futtasd):
+
+```powershell
+claude mcp add graphbrick -e GRAPHBRICK_DB=.graphbrick/graphbrick.db -- uv --directory D:/Projects/graphbrick run graphbrick
+```
+
+A relatív `GRAPHBRICK_DB` útvonal a szerver indítási mappájához képest értendő. A `source`
+útvonalak az adatbázis mappájához képest oldódnak fel, ez a `GRAPHBRICK_ROOT` változóval felülírható.
+
+## Bekötés Claude Desktopba (vagy más MCP kliensbe)
+
+`claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "graphbrick": {
+      "command": "uv",
+      "args": ["--directory", "D:/Projects/graphbrick", "run", "graphbrick"],
+      "env": {
+        "GRAPHBRICK_DB": "D:/Projects/graphbrick/data/graphbrick.db",
+        "GRAPHBRICK_ROOT": "D:/Projects/sajat-projekt"
+      }
+    }
+  }
+}
+```
+
+## Kipróbálás MCP Inspectorral
+
+```powershell
+npx @modelcontextprotocol/inspector uv --directory D:/Projects/graphbrick run graphbrick
+```
+
+## Felépítés
+
+- `src/graphbrick/store.py`: a gráflogika (SQLite, rekurzív CTE-k, FTS5). MCP nélkül is használható.
+- `src/graphbrick/server.py`: vékony MCP réteg (`mcp` SDK 2.x, MCPServer) és az AI-nak szóló használati utasítás.
+- `tests/`: pytest tesztek.
+
+## Ötletek a folytatáshoz
+
+- Token-mérés: ugyanazok a feladatok graphbrickkel és nélküle.
+- Vektoros keresés a belépési pont megtalálására (hibrid keresés).
+- Importáló: Markdown dokumentációból téglajavaslatok, emberi jóváhagyással.
+- Git hook, ami commit után lefuttatja a `check_stale`-t.

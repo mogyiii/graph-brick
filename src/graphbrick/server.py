@@ -1,0 +1,163 @@
+"""MCP server exposing a BrickStore.
+
+Config (environment variables):
+  GRAPHBRICK_DB    path of the SQLite file   (default: ./graphbrick.db)
+  GRAPHBRICK_ROOT  folder that relative `source` paths are resolved against
+                   (default: the folder of the database file)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+from mcp.server.mcpserver import MCPServer
+
+from .store import BRICK_KINDS, EDGE_TYPES, BrickError, BrickStore
+
+INSTRUCTIONS = f"""\
+graphbrick is a layered knowledge graph. Knowledge is stored as small "bricks"
+linked by typed edges; `builds_on` / `part_of` edges form an acyclic wall where
+each brick rests on its prerequisites.
+
+How to use it well:
+- Before reading lots of files or docs about a topic, call get_context(topic).
+  It returns only the bricks needed, foundations first, within a size budget.
+- Call overview() once to see what the graph covers.
+- When you learn something durable (a design decision, how a module works, a
+  rule, a gotcha), save it with add_brick: one idea per brick, short body, a
+  `source` (file path, file:line or URL) and `builds_on` links to prerequisites.
+- Prefer updating an existing brick (same id) over creating a near-duplicate;
+  search() first.
+- If get_context flags a brick as OUTDATED or SOURCE CHANGED, verify it against
+  the source and update it.
+
+Edge types: {", ".join(EDGE_TYPES)}. Brick kinds: {", ".join(BRICK_KINDS)}.
+"""
+
+mcp = MCPServer("graphbrick", instructions=INSTRUCTIONS)
+_store: BrickStore | None = None
+
+
+def store() -> BrickStore:
+    global _store
+    if _store is None:
+        db = Path(os.environ.get("GRAPHBRICK_DB", "graphbrick.db")).expanduser().resolve()
+        db.parent.mkdir(parents=True, exist_ok=True)
+        root = os.environ.get("GRAPHBRICK_ROOT") or db.parent
+        _store = BrickStore(db, root=root)
+    return _store
+
+
+def _ok(data) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=1)
+
+
+def _safe(fn, *args, **kwargs) -> str:
+    try:
+        result = fn(*args, **kwargs)
+    except BrickError as e:
+        return f"Error: {e}"
+    return result if isinstance(result, str) else _ok(result)
+
+
+@mcp.tool()
+def get_context(topic: str, depth: int = 3, max_chars: int = 6000, include_related: bool = True) -> str:
+    """Get the minimal knowledge needed for a topic, foundations first.
+
+    topic: a brick id, or free text (the best matching bricks are used as targets).
+    depth: how many prerequisite layers to follow down.
+    max_chars: size budget; bricks beyond it are listed by title only.
+    """
+    return _safe(store().get_context, topic, depth=depth, max_chars=max_chars,
+                 include_related=include_related)
+
+
+@mcp.tool()
+def search(query: str, limit: int = 10) -> str:
+    """Full-text search over brick titles, bodies and tags. Returns ids and snippets."""
+    return _safe(store().search, query, limit=limit)
+
+
+@mcp.tool()
+def get_brick(id: str) -> str:
+    """Read one brick in full, with its incoming and outgoing edges."""
+    return _safe(store().get_brick, id)
+
+
+@mcp.tool()
+def add_brick(
+    title: str | None = None,
+    body: str | None = None,
+    id: str | None = None,
+    kind: str | None = None,
+    tags: list[str] | None = None,
+    source: str | None = None,
+    builds_on: list[str] | None = None,
+    part_of: list[str] | None = None,
+) -> str:
+    """Create a brick, or update an existing one (pass its id; only given fields change).
+
+    One idea per brick, body ideally under ~1000 characters.
+    kind: concept | api | decision | rule | howto | example | fact | doc
+    source: where this comes from, e.g. "src/auth.py:40" or a URL. Local files are
+            fingerprinted so later changes mark the brick as possibly stale.
+    builds_on: ids of prerequisite bricks. part_of: ids of bricks this is a component of.
+    """
+    return _safe(store().upsert_brick, title, body, id=id, kind=kind, tags=tags,
+                 source=source, builds_on=builds_on, part_of=part_of)
+
+
+@mcp.tool()
+def link(src: str, dst: str, type: str = "builds_on", note: str = "") -> str:
+    """Connect two bricks: src --type--> dst.
+
+    builds_on: src needs dst first | part_of: src is a component of dst |
+    example_of | supersedes: src replaces dst | contradicts | related
+    """
+    return _safe(store().link, src, dst, type, note)
+
+
+@mcp.tool()
+def unlink(src: str, dst: str, type: str | None = None) -> str:
+    """Remove the edge(s) from src to dst (all types if type is omitted)."""
+    return _safe(store().unlink, src, dst, type)
+
+
+@mcp.tool()
+def impact(id: str, depth: int = 5) -> str:
+    """List bricks that build on this one, directly or indirectly: what to re-check if it changes."""
+    return _safe(store().impact, id, depth=depth)
+
+
+@mcp.tool()
+def overview() -> str:
+    """Size of the graph, kinds, edge counts, main foundation bricks and top tags."""
+    return _safe(store().overview)
+
+
+@mcp.tool()
+def list_bricks(kind: str | None = None, tag: str | None = None, limit: int = 50) -> str:
+    """List brick ids and titles, optionally filtered by kind or tag."""
+    return _safe(store().list_bricks, kind=kind, tag=tag, limit=limit)
+
+
+@mcp.tool()
+def check_stale() -> str:
+    """List bricks whose source file changed or disappeared since the brick was written."""
+    return _safe(store().check_stale)
+
+
+@mcp.tool()
+def delete_brick(id: str) -> str:
+    """Delete a brick and its edges. Reports bricks that built on it."""
+    return _safe(store().delete_brick, id)
+
+
+def main() -> None:
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()
