@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import threading
@@ -38,6 +39,8 @@ MIN_CONTEXT_CHARS = 400
 HUB_MIN_DEPENDENTS = 5   # a brick this many others build on counts as a hub
 HUB_PENALTY = 1.5        # hubs rank as if they were this many layers further away
 OMITTED_RESERVE = 160    # room kept for the "Not shown" line
+MIN_TERM_WEIGHT = 0.05   # floor for the IDF weight of a very common query word
+SEED_RATIO = 0.75        # free-text targets: hits scoring at least this share of the best
 TRUNCATED = " …[truncated; get_brick for the rest]"
 
 # Words that carry no topic in a question (Hungarian and English, accents folded).
@@ -45,6 +48,7 @@ STOPWORDS = frozenset("""
 a az egy es is hogy mi mit mik mely melyik mennyi mennyit milyen mikor miert hol hova honnan
 hogyan ha nem de vagy van vannak volt lesz kell kene kellene lehet ez ezt azt ezek azok meg
 mar csak mint ami amit aki ideig tart adjak adj hozza uj ra re ban ben bol
+koze kozott kozul alatt felett utan elott mellett szerint nelkul miatt altal fele keresztul
 the an of to in on for and or is are was be how what why when where which who do does did
 with can should i my me it this that these those new add
 """.split())
@@ -66,8 +70,10 @@ def query_terms(query: str) -> list[str]:
 def stem(term: str) -> str:
     """Crude stem: drop the last letters of long words so inflected forms still match
     as a prefix. Hungarian suffixes can change the end of the stem too (jelszó →
-    jelszava), so longer words lose more: jelszava → jelsz, jelszot → jelsz."""
-    if len(term) >= 8:
+    jelszava), so longer words lose more: jelszavat → jelsz, jelszava → jelsz, jelszot → jelsz."""
+    if len(term) >= 9:
+        return term[:-4]
+    if len(term) == 8:
         return term[:-3]
     if len(term) >= 6:
         return term[:-2]
@@ -89,15 +95,40 @@ def prefixes(term: str) -> tuple[str, str]:
     return (term[:-1] if len(term) >= 5 else term), stem(term)
 
 
-def coverage(terms: list[tuple[str, str]], words: set[str]) -> float:
-    """Query terms found in a brick: 1 for a close match, 0.5 for a loose one."""
+SHORT_TERM = 3  # terms this short must match a whole word (jwt, 100), not a prefix
+
+
+def has(prefix: str, words: set[str]) -> bool:
+    """Does some word start with prefix? A very short prefix must be the whole word."""
+    if len(prefix) <= SHORT_TERM:
+        return prefix in words
+    return any(x.startswith(prefix) for x in words)
+
+
+def fts_term(prefix: str) -> str:
+    """The FTS5 query for one prefix, matching the rule of has()."""
+    return f'"{prefix}"' if len(prefix) <= SHORT_TERM else f'"{prefix}"*'
+
+
+Weights = list[tuple[float, float]]
+
+
+def coverage(terms: list[tuple[str, str]], words: set[str], weights: Weights | None = None) -> float:
+    """Query terms found in a brick. A close match scores the close weight, a loose one
+    half the loose weight. Without weights every term weighs 1."""
     score = 0.0
-    for close, loose in terms:
-        if any(w.startswith(close) for w in words):
-            score += 1.0
-        elif any(w.startswith(loose) for w in words):
-            score += 0.5
+    for i, (close, loose) in enumerate(terms):
+        w_close, w_loose = weights[i] if weights else (1.0, 1.0)
+        if has(close, words):
+            score += w_close
+        elif has(loose, words):
+            score += 0.5 * w_loose
     return score
+
+
+def matched(terms: list[tuple[str, str]], words: set[str]) -> int:
+    """How many query terms a brick contains at all (close or loose)."""
+    return sum(1 for _, loose in terms if has(loose, words))
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS bricks(
@@ -370,7 +401,7 @@ class BrickStore:
         if not terms:
             return [], 0
         if self.fts:
-            match = " OR ".join(f'"{loose}"*' for _, loose in terms)
+            match = " OR ".join(fts_term(loose) for _, loose in terms)
             rows = self.conn.execute(
                 "SELECT b.id, b.title, b.kind, b.body, b.tags,"
                 " snippet(bricks_fts, 2, '[', ']', '…', 12) AS snippet,"
@@ -383,21 +414,42 @@ class BrickStore:
             rows = self.conn.execute(
                 "SELECT id, title, kind, body, tags, substr(body,1,80) AS snippet, 0 AS rank FROM bricks"
             ).fetchall()
+        weights = self._term_weights(terms, None if self.fts else rows)
         hits = []
         for r in rows:
-            covered = coverage(terms, brick_text(r))
+            words = brick_text(r)
+            covered = coverage(terms, words, weights)
             if covered:
                 hits.append({"id": r["id"], "title": r["title"], "kind": r["kind"],
-                             "snippet": r["snippet"], "covered": covered, "_rank": r["rank"]})
+                             "snippet": r["snippet"], "covered": covered,
+                             "terms": matched(terms, words), "_rank": r["rank"]})
         hits.sort(key=lambda h: (-h["covered"], h["_rank"], h["id"]))
         for h in hits:
             del h["_rank"]
         return hits[:limit], len(terms)
 
+    def _term_weights(self, terms: list[tuple[str, str]], rows=None) -> Weights:
+        """IDF weights (close, loose) of each query term: a word that few bricks contain
+        says more about the topic than one that nearly all contain (kliens, szerver…).
+        The loose stem gets its own weight, because it can be far more common than the
+        exact form (tarolj… is rare, tarol… is everywhere)."""
+        n = self.conn.execute("SELECT COUNT(*) FROM bricks").fetchone()[0]
+
+        def idf(prefix: str) -> float:
+            if rows is None:
+                df = self.conn.execute(
+                    "SELECT COUNT(*) FROM bricks_fts WHERE bricks_fts MATCH ?", (fts_term(prefix),)).fetchone()[0]
+            else:
+                df = sum(1 for r in rows if has(prefix, brick_text(r)))
+            return max(math.log((n + 1) / (df + 0.5)), MIN_TERM_WEIGHT)
+
+        return [(idf(close), idf(loose)) for close, loose in terms]
+
     def search(self, query: str, limit: int = 10) -> list[dict]:
         hits, n = self._search_scored(query, limit)
         for h in hits:
-            h["matched"] = f"{h.pop('covered'):g}/{n} terms"
+            h["score"] = round(h.pop("covered"), 2)
+            h["matched"] = f"{h.pop('terms')}/{n} terms"
         self.last_ids = [h["id"] for h in hits]
         return hits
 
@@ -450,7 +502,7 @@ class BrickStore:
         if not hits:
             return []
         best = hits[0]["covered"]
-        return [h["id"] for h in hits if h["covered"] == best][:max_seeds]
+        return [h["id"] for h in hits if h["covered"] >= SEED_RATIO * best][:max_seeds]
 
     def _dependents_count(self, ids) -> dict[str, int]:
         q = ",".join("?" * len(ids))
@@ -486,7 +538,9 @@ class BrickStore:
         # Relevance of every brick in the closure to the topic (0..1).
         topic = rows[target]["title"] + " " + rows[target]["tags"] if target in rows else target
         terms = [prefixes(t) for t in query_terms(topic)]
-        rel = {bid: coverage(terms, brick_text(rows[bid])) / len(terms) if terms else 0.0 for bid in dist}
+        weights = self._term_weights(terms, None if self.fts else list(rows.values())) if terms else []
+        total = sum(w for w, _ in weights) or 1.0
+        rel = {bid: coverage(terms, brick_text(rows[bid]), weights) / total for bid in dist}
         dependents = self._dependents_count(tuple(dist))
 
         def priority(bid: str) -> tuple:
