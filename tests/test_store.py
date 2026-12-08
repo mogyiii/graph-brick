@@ -224,3 +224,16 @@ def test_title_match_outranks_a_passing_mention(s):
     s.upsert_brick("Napló", "A jelszó nem kerül a naplóba.", id="log")
     hits = [h["id"] for h in s.search("Hogyan tárolja a szerver a játékosok jelszavát?")]
     assert hits[:2] == ["password", "goblins"]  # the passing mention (log) comes last
+
+
+def test_context_includes_relevant_dependents(s):
+    s.upsert_brick("Password hashing", "PBKDF2 with a salt per account.", id="pw-hash")
+    for i in range(3):
+        s.upsert_brick(f"Filler {i}", "Unrelated text about maps.", id=f"filler-{i}")
+    s.upsert_brick("Login flow", "The server checks the password.", id="login",
+                   builds_on=["pw-hash"])
+    s.upsert_brick("Admin panel", "Lists accounts.", id="admin", builds_on=["pw-hash"])
+    ctx = s.get_context("password hashing", max_chars=3000)
+    assert "(login, concept) [builds on the target]" in ctx
+    assert "Lists accounts" not in ctx
+    assert set(s.last_ids) == {"pw-hash", "login"}

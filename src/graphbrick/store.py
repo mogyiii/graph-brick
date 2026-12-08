@@ -39,6 +39,7 @@ MIN_CONTEXT_CHARS = 400
 HUB_MIN_DEPENDENTS = 5   # a brick this many others build on counts as a hub
 HUB_PENALTY = 1.5        # hubs rank as if they were this many layers further away
 OMITTED_RESERVE = 160    # room kept for the "Not shown" line
+USER_MIN_REL = 0.3       # a brick building on a target joins the context if it matches the topic this well
 MIN_TERM_WEIGHT = 0.05   # floor for the IDF weight of a very common query word
 SEED_RATIO = 0.75        # free-text targets: hits scoring at least this share of the best
 TRUNCATED = " …[truncated; get_brick for the rest]"
@@ -583,15 +584,25 @@ class BrickStore:
             return f"Nothing found for '{target}'. Try search() with other words, or overview()."
         seed_rank = {b: i for i, b in enumerate(seeds)}
         dist = self._closure(seeds, depth, downward=True)
-        ph = ",".join("?" * len(dist))
-        rows = {r["id"]: r for r in self.conn.execute(f"SELECT * FROM bricks WHERE id IN ({ph})", tuple(dist))}
+        # Bricks that build directly on a target (login-flow on password-hashing) are
+        # candidates too: they show the target in use. They stay only if they match the topic.
+        sq = ",".join("?" * len(seeds))
+        users = {r["src"] for r in self.conn.execute(
+            f"SELECT src FROM edges WHERE type IN ({','.join('?' * len(STRUCTURAL))}) AND dst IN ({sq})",
+            (*STRUCTURAL, *seeds))} - set(dist)
+        ph = ",".join("?" * (len(dist) + len(users)))
+        rows = {r["id"]: r for r in self.conn.execute(
+            f"SELECT * FROM bricks WHERE id IN ({ph})", (*dist, *users))}
 
         # Relevance of every brick in the closure to the topic (0..1).
         topic = rows[target]["title"] + " " + rows[target]["tags"] if target in rows else target
         terms = [prefixes(t) for t in query_terms(topic)]
         weights = self._term_weights(terms, None if self.fts else list(rows.values())) if terms else []
         total = sum(w for w, _ in weights) or 1.0
-        rel = {bid: coverage(terms, brick_text(rows[bid]), weights) / total for bid in dist}
+        rel = {bid: coverage(terms, brick_text(rows[bid]), weights) / total for bid in rows}
+        users = {u for u in users if rel[u] >= USER_MIN_REL}
+        dist.update({u: 1 for u in users})
+        ph = ",".join("?" * len(dist))
         dependents = self._dependents_count(tuple(dist))
 
         def priority(bid: str) -> tuple:
@@ -609,6 +620,8 @@ class BrickStore:
             flags = []
             if dist[bid] == 0:
                 flags.append("TARGET")
+            if bid in users:
+                flags.append("builds on the target")
             if bid in superseded:
                 flags.append(f"OUTDATED, superseded by {superseded[bid]}")
             if bid in stale:
@@ -677,6 +690,8 @@ class BrickStore:
             ).fetchall()
             if rel_edges and fit("\n## Nearby (not expanded)"):
                 for e in rel_edges:
+                    if e["src"] in blocks and e["dst"] in blocks:
+                        continue  # both shown in full: the edge says nothing new
                     if not fit(f"- {e['src']} -{e['type']}-> {e['dst']}"):
                         break
         self.last_ids = list(blocks)
