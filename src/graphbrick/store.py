@@ -88,10 +88,46 @@ def brick_text(row) -> set[str]:
     return set(re.findall(r"\w+", fold(text.replace("-", " ").replace(",", " "))))
 
 
+V_STEM = re.compile(r"^(\w{4,}?)([ao])v[aeiou]\w*$")
+
+
+def v_base(term: str) -> str | None:
+    """The dictionary form of a Hungarian v-stem (folded): a suffix turns a final ó/ő
+    into av/ov (jelszó → jelszavát, kő → kövek), so the inflected word no longer starts
+    with its own base. Returns jelszo for jelszavat, or None when the rule does not apply."""
+    m = V_STEM.match(term)
+    return m.group(1) + "o" if m else None
+
+
+# Common Hungarian case and plural endings (folded), longest first. Stripping one gives
+# a lemma-like close prefix, so the weight of a term reflects the word, not its
+# inflection: jatekosok → jatekos (common), not jatekoso (rare by accident).
+SUFFIXES = sorted("""
+    aval evel val vel ban ben bol rol tol nak nek hoz hez nal nel kent
+    jat jet ja je at et ot ok ek ak ba be ra re
+""".split(), key=len, reverse=True)
+MIN_LEMMA = 4
+
+
+def strip_suffix(term: str) -> str | None:
+    """term without one common ending, or None when none applies or too little is left."""
+    for suf in SUFFIXES:
+        if term.endswith(suf) and len(term) - len(suf) >= MIN_LEMMA:
+            return term[: -len(suf)]
+    return None
+
+
 def prefixes(term: str) -> tuple[str, str]:
     """(close, loose) prefixes of a term: close drops one letter of a 5+ letter word,
     loose is the crude stem. A close match is strong evidence; a loose one is weaker,
-    because a short stem also starts unrelated words (jatek… of jateknap / jatekos)."""
+    because a short stem also starts unrelated words (jatek… of jateknap / jatekos).
+    For a v-stem the close prefix is the restored base (jelszavat → jelszo)."""
+    lemma = strip_suffix(term)
+    base = v_base(term) or (v_base(lemma) if lemma else None)
+    if base:
+        return base, stem(term)
+    if lemma:
+        return lemma, stem(term)
     return (term[:-1] if len(term) >= 5 else term), stem(term)
 
 
@@ -113,14 +149,29 @@ def fts_term(prefix: str) -> str:
 Weights = list[tuple[float, float]]
 
 
-def coverage(terms: list[tuple[str, str]], words: set[str], weights: Weights | None = None) -> float:
+def brick_head(row) -> set[str]:
+    """The folded words of a brick's id, title and tags: what the brick is about."""
+    text = " ".join(str(row[k] or "") for k in ("id", "title", "tags"))
+    return set(re.findall(r"\w+", fold(text.replace("-", " ").replace(",", " "))))
+
+
+TITLE_BONUS = 1.0  # a close match in the title or tags counts this much extra
+TITLE_MIN_WEIGHT = 1.5  # ...for a word at least this rare: a generic one (szerver) in a title says little
+
+
+def coverage(terms: list[tuple[str, str]], words: set[str], weights: Weights | None = None,
+             head: set[str] | None = None) -> float:
     """Query terms found in a brick. A close match scores the close weight, a loose one
-    half the loose weight. Without weights every term weighs 1."""
+    half the loose weight. Without weights every term weighs 1. With head (see
+    brick_head()), a close match there adds TITLE_BONUS times the close weight: a brick
+    titled with the word is about it, one that mentions it in passing is not."""
     score = 0.0
     for i, (close, loose) in enumerate(terms):
         w_close, w_loose = weights[i] if weights else (1.0, 1.0)
         if has(close, words):
             score += w_close
+            if head is not None and w_close >= TITLE_MIN_WEIGHT and has(close, head):
+                score += TITLE_BONUS * w_close
         elif has(loose, words):
             score += 0.5 * w_loose
     return score
@@ -418,7 +469,7 @@ class BrickStore:
         hits = []
         for r in rows:
             words = brick_text(r)
-            covered = coverage(terms, words, weights)
+            covered = coverage(terms, words, weights, brick_head(r))
             if covered:
                 hits.append({"id": r["id"], "title": r["title"], "kind": r["kind"],
                              "snippet": r["snippet"], "covered": covered,

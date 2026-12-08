@@ -1,6 +1,6 @@
 import pytest
 
-from graphbrick.store import BrickError, BrickStore, slugify
+from graphbrick.store import BrickError, BrickStore, prefixes, slugify
 
 
 @pytest.fixture
@@ -207,3 +207,20 @@ def test_close_match_beats_a_shared_short_stem(s):
     s.upsert_brick("Játéknap", "Egy játéknap 120 s.", id="day")
     assert [h["id"] for h in s.search("játéknap")][:2] == ["day", "player"]
     assert s.resolve("mennyi ideig tart egy játéknap") == ["day"]
+
+
+def test_hungarian_inflections_give_lemma_prefixes():
+    assert prefixes("jelszavat") == ("jelszo", "jelsz")  # jelszó → jelszavát: v-stem
+    assert prefixes("jatekosok")[0] == "jatekos"  # plural ending, not jatekoso
+    assert prefixes("tarolja")[0] == "tarol"
+    assert prefixes("kave")[0] == "kave"  # too short to strip
+
+
+def test_title_match_outranks_a_passing_mention(s):
+    for i in range(10):
+        s.upsert_brick(f"Filler {i}", "Unrelated text about maps.", id=f"filler-{i}")
+    s.upsert_brick("Goblinok", "A goblinok tárolják a zsákmányt.", id="goblins")
+    s.upsert_brick("Jelszó-hash: PBKDF2", "Sózott hash fiókonként.", id="password")
+    s.upsert_brick("Napló", "A jelszó nem kerül a naplóba.", id="log")
+    hits = [h["id"] for h in s.search("Hogyan tárolja a szerver a játékosok jelszavát?")]
+    assert hits[:2] == ["password", "goblins"]  # the passing mention (log) comes last
