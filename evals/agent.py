@@ -108,6 +108,8 @@ def run_one(q: dict, condition: str, a, mcp_files: dict[str, Path]) -> dict:
     except subprocess.TimeoutExpired:
         data, tools, err = {}, [], f"timeout after {a.timeout}s"
     usage = data.get("usage") or {}
+    if not err and re.search(r"hit your (session|usage|weekly) limit", data.get("result", ""), re.I):
+        err = "usage limit reached"  # counts as an error, so a later run redoes it
     return {
         "id": q["id"], "condition": condition, "answer": data.get("result", ""), "tools": tools,
         "error": err or ("" if data.get("subtype") == "success" else data.get("subtype", "")),
