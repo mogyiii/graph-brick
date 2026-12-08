@@ -68,6 +68,14 @@ def query_terms(query: str) -> list[str]:
     return list(dict.fromkeys(terms or words))
 
 
+def query_prefixes(query: str) -> list[tuple[str, str]]:
+    """(close, loose) prefixes of each topic word of a query. Hungarian suffix rules
+    apply only to words written with Hungarian accents (játékosok, jelszavát): on
+    English words they would cut real letters (combat → comb)."""
+    accented = {fold(w) for w in re.findall(r"\w+", query.lower()) if fold(w) != w}
+    return [prefixes(t, hungarian=t in accented) for t in query_terms(query)]
+
+
 def stem(term: str) -> str:
     """Crude stem: drop the last letters of long words so inflected forms still match
     as a prefix. Hungarian suffixes can change the end of the stem too (jelszó →
@@ -118,13 +126,13 @@ def strip_suffix(term: str) -> str | None:
     return None
 
 
-def prefixes(term: str) -> tuple[str, str]:
+def prefixes(term: str, hungarian: bool = True) -> tuple[str, str]:
     """(close, loose) prefixes of a term: close drops one letter of a 5+ letter word,
     loose is the crude stem. A close match is strong evidence; a loose one is weaker,
     because a short stem also starts unrelated words (jatek… of jateknap / jatekos).
     For a v-stem the close prefix is the restored base (jelszavat → jelszo)."""
-    lemma = strip_suffix(term)
-    base = v_base(term) or (v_base(lemma) if lemma else None)
+    lemma = strip_suffix(term) if hungarian else None
+    base = (v_base(term) or (v_base(lemma) if lemma else None)) if hungarian else None
     if base:
         return base, stem(term)
     if lemma:
@@ -449,7 +457,7 @@ class BrickStore:
         Each hit carries `covered` (see coverage()). Terms are matched as prefixes, so an
         inflected word still finds its brick (jelszó / jelszót / jelszava).
         """
-        terms = [prefixes(t) for t in query_terms(query)]
+        terms = query_prefixes(query)
         if not terms:
             return [], 0
         if self.fts:
@@ -596,7 +604,7 @@ class BrickStore:
 
         # Relevance of every brick in the closure to the topic (0..1).
         topic = rows[target]["title"] + " " + rows[target]["tags"] if target in rows else target
-        terms = [prefixes(t) for t in query_terms(topic)]
+        terms = query_prefixes(topic)
         weights = self._term_weights(terms, None if self.fts else list(rows.values())) if terms else []
         total = sum(w for w, _ in weights) or 1.0
         rel = {bid: coverage(terms, brick_text(rows[bid]), weights) / total for bid in rows}

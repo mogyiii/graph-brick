@@ -27,10 +27,18 @@ each brick rests on its prerequisites.
 How to use it well:
 - Before reading lots of files or docs about a topic, call get_context(topic).
   It returns only the bricks needed, foundations first, within a size budget.
+- Search is lexical (keyword prefixes, rare words weigh more); it knows no
+  synonyms and no translation. So query with 4-10 ENGLISH keywords, whatever
+  language the user speaks: the key concepts, the technical terms and code
+  names the docs likely use, and a synonym or two (e.g. "Spearman counter
+  strong weak", not "Kik ellen jó a lándzsás?").
 - Call overview() once to see what the graph covers.
 - When you learn something durable (a design decision, how a module works, a
-  rule, a gotcha), save it with add_brick: one idea per brick, short body, a
-  `source` (file path, file:line or URL) and `builds_on` links to prerequisites.
+  rule, a gotcha), save it with add_brick: one idea per brick, a `source`
+  (file path, file:line or URL) and `builds_on` links to prerequisites.
+- Write bricks in English, terse, telegraphic: facts, numbers, code names and
+  the reason in a short clause; no filler ("Tick 100 ms. Slow tick > 80 ms ->
+  log. Why: ..."). Use the words a reader would search for.
 - Prefer updating an existing brick (same id) over creating a near-duplicate;
   search() first.
 - If get_context flags a brick as OUTDATED or SOURCE CHANGED, verify it against
@@ -84,7 +92,7 @@ def _safe(fn, *args, **kwargs) -> str:
 def get_context(topic: str, depth: int = 3, max_chars: int = 6000, include_related: bool = True) -> str:
     """Get the minimal knowledge needed for a topic, foundations first.
 
-    topic: a brick id, or free text (the best matching bricks are used as targets).
+    topic: a brick id, or English keywords (the best matching bricks are used as targets).
     depth: how many prerequisite layers to follow down.
     max_chars: size budget; bricks beyond it are listed by title only.
     """
@@ -94,7 +102,7 @@ def get_context(topic: str, depth: int = 3, max_chars: int = 6000, include_relat
 
 @mcp.tool()
 def search(query: str, limit: int = 10) -> str:
-    """Full-text search over brick titles, bodies and tags. Returns ids and snippets."""
+    """Keyword search over brick titles, bodies and tags (use English keywords). Returns ids and snippets."""
     return _safe(store().search, query, limit=limit)
 
 
@@ -117,7 +125,7 @@ def add_brick(
 ) -> str:
     """Create a brick, or update an existing one (pass its id; only given fields change).
 
-    One idea per brick, body ideally under ~1000 characters.
+    One idea per brick, body ideally under ~1000 characters, in terse English.
     kind: concept | api | decision | rule | howto | example | fact | doc
     source: where this comes from, e.g. "src/auth.py:40" or a URL. Local files are
             fingerprinted so later changes mark the brick as possibly stale.

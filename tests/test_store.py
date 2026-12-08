@@ -1,6 +1,6 @@
 import pytest
 
-from graphbrick.store import BrickError, BrickStore, prefixes, slugify
+from graphbrick.store import BrickError, BrickStore, prefixes, query_prefixes, slugify
 
 
 @pytest.fixture
@@ -237,3 +237,8 @@ def test_context_includes_relevant_dependents(s):
     assert "(login, concept) [builds on the target]" in ctx
     assert "Lists accounts" not in ctx
     assert set(s.last_ids) == {"pw-hash", "login"}
+
+
+def test_hungarian_rules_only_for_accented_words():
+    assert query_prefixes("játékosok")[0][0] == "jatekos"
+    assert query_prefixes("combat target") == [("comba", "comb"), ("targe", "targ")]

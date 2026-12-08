@@ -17,7 +17,7 @@ get_context("auth flow")
 | Eszköz | Mire jó |
 |---|---|
 | `get_context(topic, depth, max_chars)` | A fő lekérdezés: a téma és az előfeltételei, alapoktól felfelé. A teljes válasz a `max_chars` kereten belül marad. A kereten túli téglák csak azonosítóval szerepelnek. |
-| `search(query)` | Teljes szöveges keresés (FTS5, ékezetfüggetlen, egyszerű magyar szótövezéssel). A találatok aszerint rangsorolódnak, hány kérdésszót fednek le, nem kell mindegyiknek egyeznie. |
+| `search(query)` | Kulcsszavas keresés (FTS5, ékezetfüggetlen, IDF-súlyozott). A találatok aszerint rangsorolódnak, hány kérdésszót fednek le, nem kell mindegyiknek egyeznie. Ékezetes (magyar) szavakra egyszerű magyar szótövezés is fut. |
 | `get_brick(id)` | Egy tégla teljes tartalma a be- és kimenő éleivel. |
 | `add_brick(...)` | Új tégla, vagy meglévő frissítése (azonos `id` esetén). Rögtön megadhatók a `builds_on` / `part_of` kapcsolatok. |
 | `link` / `unlink` | Élek kezelése. Ciklust okozó strukturális élt a szerver elutasít. |
@@ -25,6 +25,16 @@ get_context("auth flow")
 | `overview()` | Méret, típusok, alaptéglák, címkék: gyors tájékozódás az AI-nak. |
 | `list_bricks`, `check_stale`, `delete_brick` | Listázás, elavulás-ellenőrzés, törlés. |
 | `usage_stats(days)` | A használati napló összesítése: hívások és válaszméretek eszközönként, a leggyakrabban és a soha ki nem adott téglák, valamint az eredmény nélküli lekérdezések (hiányzó tudás). |
+
+**Nyelv: angol téglák, angol kulcsszavak.** A keresés lexikális: nem ismer szinonimát és nem fordít.
+Ezért a szerver utasításai azt kérik az AI-tól, hogy a téglákat tömör, távirati stílusú angolsággal
+írja, és angol kulcsszavakkal (szinonimákkal) keressen, bármilyen nyelven kérdez a felhasználó.
+A Geldar-gráfon mérve (48 kérdés, `evals/retrieval.py`) az átfogalmazott kérdéseknél így a hit@1
+0,38-ról 0,90-re, a recall@5 0,67-ről 0,98-ra nőtt a magyar téglákhoz és nyers kérdésekhez képest.
+
+**Mérés:** `evals/retrieval.py --db ... --questions ...` kérdéssoron méri a keresést (hit@1,
+recall@5, és hogy a `get_context` teljes szöveggel adja-e a releváns téglákat). Egy kérdéshez
+`query` mezőben megadható az a keresőszöveg, amelyet egy LLM küldene.
 
 **Éltípusok:** `builds_on`, `part_of`, `example_of`, `supersedes`, `contradicts`, `related`.
 

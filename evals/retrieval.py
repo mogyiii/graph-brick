@@ -45,8 +45,9 @@ def evaluate(store: BrickStore, questions: list[dict], budget: int) -> list[dict
     for q in questions:
         relevant = [r for r in q["relevant"] if r in known]
         missing = [r for r in q["relevant"] if r not in known]
-        hits = [h["id"] for h in store.search(q["question"], limit=5)]
-        ctx = store.get_context(q["question"], max_chars=budget)
+        query = q.get("query") or q["question"]  # an LLM-written search query, if given
+        hits = [h["id"] for h in store.search(query, limit=5)]
+        ctx = store.get_context(query, max_chars=budget)
         full = set(store.last_ids or [])
         named = full | listed_not_shown(ctx)
         n = len(relevant) or 1
