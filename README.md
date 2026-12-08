@@ -1,88 +1,102 @@
 # graphbrick
 
-Rétegzett tudásgráf LLM-eknek, MCP szerveren keresztül.
+A layered knowledge graph for LLMs, served over MCP.
 
-A tudás kis, önálló **téglákban** (brick) tárolódik: egy fogalom, egy API, egy döntés, egy szabály.
-A téglák típusos élekkel kapcsolódnak. A `builds_on` és a `part_of` élek körmentes „falat” alkotnak:
-minden tégla az előfeltételeire épül. Így az AI nem fájlokat túr, hanem lekérdezi a témához
-**minimálisan szükséges** téglákat, alulról felfelé sorba rendezve, egy karakterkereten belül.
+Knowledge lives in small, self-contained **bricks**: one concept, one API, one decision, one rule.
+Bricks are joined by typed edges. `builds_on` and `part_of` edges form an acyclic "wall": every brick
+rests on its prerequisites. Instead of digging through files, the AI asks for the **minimal set of
+bricks** a topic needs, ordered from the foundations up, within a character budget.
 
 ```
 get_context("auth flow")
   → TCP → HTTP → JWT, Sessions → Auth flow [TARGET]
 ```
 
-## Eszközök (MCP tools)
+## Tools
 
-| Eszköz | Mire jó |
+| Tool | What it does |
 |---|---|
-| `get_context(topic, depth, max_chars)` | A fő lekérdezés: a téma és az előfeltételei, alapoktól felfelé. A teljes válasz a `max_chars` kereten belül marad. A kereten túli téglák csak azonosítóval szerepelnek. |
-| `search(query)` | Kulcsszavas keresés (FTS5, ékezetfüggetlen, IDF-súlyozott). A találatok aszerint rangsorolódnak, hány kérdésszót fednek le, nem kell mindegyiknek egyeznie. Ékezetes (magyar) szavakra egyszerű magyar szótövezés is fut. |
-| `get_brick(id)` | Egy tégla teljes tartalma a be- és kimenő éleivel. |
-| `add_brick(...)` | Új tégla, vagy meglévő frissítése (azonos `id` esetén). Rögtön megadhatók a `builds_on` / `part_of` kapcsolatok. |
-| `link` / `unlink` | Élek kezelése. Ciklust okozó strukturális élt a szerver elutasít. |
-| `impact(id)` | Mely téglák épülnek erre közvetlenül vagy közvetve, vagyis mit kell újranézni, ha ez változik. |
-| `overview()` | Méret, típusok, alaptéglák, címkék: gyors tájékozódás az AI-nak. |
-| `list_bricks`, `check_stale`, `delete_brick` | Listázás, elavulás-ellenőrzés, törlés. |
-| `usage_stats(days)` | A használati napló összesítése: hívások és válaszméretek eszközönként, a leggyakrabban és a soha ki nem adott téglák, valamint az eredmény nélküli lekérdezések (hiányzó tudás). |
+| `get_context(topic, depth, max_chars)` | The main query: the topic and its prerequisites, foundations first. The whole answer stays within `max_chars`; bricks past the budget are listed by id only. |
+| `search(query)` | Keyword search (FTS5, accent-insensitive, IDF-weighted). Hits are ranked by how much of the query they cover; not every word has to match. Accented (Hungarian) words also get simple suffix stripping. |
+| `get_brick(id)` | One brick in full, with its incoming and outgoing edges. |
+| `add_brick(...)` | Add a brick, or update one with the same `id`. `builds_on` / `part_of` links can be given at once. |
+| `link` / `unlink` | Manage edges. A structural edge that would create a cycle is refused. |
+| `impact(id)` | Which bricks build on this one, directly or indirectly: what to review when it changes. |
+| `overview()` | Size, types, foundation bricks, tags: a quick orientation for the AI. |
+| `list_bricks`, `check_stale`, `delete_brick` | List, check for outdated sources, delete. |
+| `usage_stats(days)` | Summary of the usage log: calls and answer sizes per tool, the most and never served bricks, and queries that found nothing (missing knowledge). |
 
-**Nyelv: angol téglák, angol kulcsszavak.** A keresés lexikális: nem ismer szinonimát és nem fordít.
-Ezért a szerver utasításai azt kérik az AI-tól, hogy a téglákat tömör, távirati stílusú angolsággal
-írja, és angol kulcsszavakkal (szinonimákkal) keressen, bármilyen nyelven kérdez a felhasználó.
-A Geldar-gráfon mérve (48 kérdés, `evals/retrieval.py`) az átfogalmazott kérdéseknél így a hit@1
-0,38-ról 0,90-re, a recall@5 0,67-ről 0,98-ra nőtt a magyar téglákhoz és nyers kérdésekhez képest.
+**Edge types:** `builds_on`, `part_of`, `example_of`, `supersedes`, `contradicts`, `related`.
 
-**Gyenge találat:** ha a legjobb tégla a kérdés súlyának kevesebb mint 35%-át fedi le, a `get_context`
-`WEAK MATCH` figyelmeztetéssel kezdődik: a válasz valószínűleg nincs a gráfban, az AI ezt mondja ki,
-ne találgasson. A Geldar-kérdéseken 3 nem lefedett kérdésből 2-t jelez, 45 lefedettből 1-et.
+## How it behaves
 
-**Mérés:** `evals/retrieval.py --db ... --questions ...` kérdéssoron méri a keresést (hit@1,
-recall@5, és hogy a `get_context` teljes szöveggel adja-e a releváns téglákat). Egy kérdéshez
-`query` mezőben megadható az a keresőszöveg, amelyet egy LLM küldene.
+**Language: English bricks, English keywords.** Search is lexical: it knows no synonyms and does not
+translate. So the server instructions ask the AI to write bricks in terse, telegraphic English and to
+search with 4–10 English keywords plus synonyms, whatever language the user speaks. On a real project
+graph (48 rephrased questions, `evals/retrieval.py`) this raised hit@1 from 0.38 to 0.90 and recall@5
+from 0.67 to 0.98, compared with Hungarian bricks and raw questions.
 
-**Éltípusok:** `builds_on`, `part_of`, `example_of`, `supersedes`, `contradicts`, `related`.
+**What `get_context` returns in full:** first the target(s), then their prerequisites, ranked by
+closeness and by fit to the topic. Bricks that build directly on the target are added when they are
+relevant to the query. Hubs (bricks that at least 5 others build on, such as a project overview) are
+pushed back, because nearly every query reaches them.
 
-**Elavulásjelzés:** ha egy tégla `source` mezője helyi fájlra mutat (pl. `src/auth.py:40`),
-a szerver eltárolja a fájl ujjlenyomatát. Ha a fájl később megváltozik, a `get_context`
-`SOURCE CHANGED` jelzést tesz a téglára. Ha egy téglát egy másik `supersedes` éllel felvált,
-`OUTDATED` jelzést kap.
+**Weak match:** if the best brick covers less than 35% of the query's weight, `get_context` starts with
+a `WEAK MATCH` warning: the answer is probably not in the graph, so the AI should say so rather than
+guess, or try other keywords once. On the test project it flags 9 of 15 questions the graph does not
+cover, and 1 of 45 that it does.
 
-**Mit kap teljes szöveggel a `get_context`:** először a célpont(ok), aztán az előfeltételek, közelség
-és a témához való illeszkedés szerint rangsorolva. A hubok (amelyekre legalább 5 tégla épül, például
-egy projekt-áttekintés) hátrébb kerülnek, mert szinte minden lekérdezés eléri őket.
+**Staleness:** when a brick's `source` points to a local file (e.g. `src/auth.py:40`), the server
+stores the file's hash. If the file changes later, `get_context` marks the brick `SOURCE CHANGED`.
+Re-saving the brick with the same source (`add_brick(id=..., source=...)`) re-hashes the file and
+marks it verified. A brick replaced by another through a `supersedes` edge is marked `OUTDATED`.
 
-**Használati napló:** a szerver minden eszközhívást a `usage_log` táblába ír (eszköz, paraméterek,
-válaszméret, kiadott téglák). Kikapcsolás: `GRAPHBRICK_LOG=0`. Kiértékelés: `usage_stats`.
+**Usage log:** every tool call is written to the `usage_log` table (tool, arguments, answer size,
+bricks served). Turn it off with `GRAPHBRICK_LOG=0`. Read it with `usage_stats`.
 
-## Telepítés
+## Install
 
-Kell hozzá a [uv](https://docs.astral.sh/uv/).
+Requires [uv](https://docs.astral.sh/uv/).
 
 ```powershell
-cd D:\Projects\graphbrick
+git clone https://github.com/mogyiii/graph-brick.git
+cd graph-brick
 uv sync
 uv run pytest
 ```
 
-## Bekötés Claude Code-ba
+## Connect to Claude Code
 
-Projektenként külön adatbázissal (a parancsot a projekt mappájában futtasd):
+One database per project (run this in the project folder; adjust the graphbrick path):
 
 ```powershell
 claude mcp add graphbrick -e GRAPHBRICK_DB=.graphbrick/graphbrick.db -- uv --directory D:/Projects/graphbrick run graphbrick
 ```
 
-A relatív `GRAPHBRICK_DB` útvonal a szerver indítási mappájához képest értendő. A `source`
-útvonalak az adatbázis mappájához képest oldódnak fel, ez a `GRAPHBRICK_ROOT` változóval felülírható.
+A relative `GRAPHBRICK_DB` is resolved from the folder the server starts in. `source` paths are
+resolved from the database's folder; override that with `GRAPHBRICK_ROOT`.
 
-## Elavult téglák jelzése munkamenet elején
+Claude does not reach for MCP tools on its own when it can read files instead. Add a line like this
+to the project's `CLAUDE.md`:
 
-A `graphbrick-stale` parancs Claude Code SessionStart hookként futtatható. Ha egy tégla
-forrásfájlja megváltozott vagy eltűnt, a listát a munkamenet elején Claude kontextusába teszi,
-azzal az utasítással, hogy ellenőrizze és javítsa (vagy erősítse meg) a téglát. Ha nincs elavult
-tégla, semmit nem ír ki; hiba esetén is csendben 0-val lép ki, sosem akasztja meg a munkamenetet.
+```markdown
+## Project knowledge: graphbrick first
+Before reading files to answer a question about this project, call graphbrick `get_context`
+with 4–10 English keywords. Fall back to the files only if the graph has no answer.
+```
 
-A projekt `.claude/settings.json` fájljába:
+In our end-to-end test (`evals/agent.py`), Claude without such a hint never used the graph. With it,
+it used the graph on every question, answered all 15 in-graph questions correctly, and needed about
+25% less cost and 40% fewer turns than reading the files.
+
+## Flag outdated bricks at session start
+
+The `graphbrick-stale` command runs as a Claude Code SessionStart hook. If a brick's source file
+changed or disappeared, it puts the list into Claude's context at the start of the session, with the
+instruction to check the brick and fix it (or re-confirm it). It prints nothing when every brick is
+fresh, and on any error it exits 0 quietly, so it never blocks a session.
+
+In the project's `.claude/settings.json`:
 
 ```json
 {
@@ -92,7 +106,7 @@ A projekt `.claude/settings.json` fájljába:
         "hooks": [
           {
             "type": "command",
-            "command": "uv --directory D:/Projects/graphbrick run graphbrick-stale --db D:/Projects/sajat-projekt/.graphbrick/graphbrick.db --root D:/Projects/sajat-projekt",
+            "command": "uv --directory D:/Projects/graphbrick run graphbrick-stale --db D:/Projects/my-project/.graphbrick/graphbrick.db --root D:/Projects/my-project",
             "timeout": 30
           }
         ]
@@ -102,9 +116,9 @@ A projekt `.claude/settings.json` fájljába:
 }
 ```
 
-A `--db` és `--root` helyett a `GRAPHBRICK_DB` és `GRAPHBRICK_ROOT` változók is használhatók.
+`GRAPHBRICK_DB` and `GRAPHBRICK_ROOT` can be used instead of `--db` and `--root`.
 
-## Bekötés Claude Desktopba (vagy más MCP kliensbe)
+## Connect to Claude Desktop (or another MCP client)
 
 `claude_desktop_config.json`:
 
@@ -115,28 +129,57 @@ A `--db` és `--root` helyett a `GRAPHBRICK_DB` és `GRAPHBRICK_ROOT` változók
       "command": "uv",
       "args": ["--directory", "D:/Projects/graphbrick", "run", "graphbrick"],
       "env": {
-        "GRAPHBRICK_DB": "D:/Projects/graphbrick/data/graphbrick.db",
-        "GRAPHBRICK_ROOT": "D:/Projects/sajat-projekt"
+        "GRAPHBRICK_DB": "D:/Projects/my-project/.graphbrick/graphbrick.db",
+        "GRAPHBRICK_ROOT": "D:/Projects/my-project"
       }
     }
   }
 }
 ```
 
-## Kipróbálás MCP Inspectorral
+## Try it with MCP Inspector
 
 ```powershell
 npx @modelcontextprotocol/inspector uv --directory D:/Projects/graphbrick run graphbrick
 ```
 
-## Felépítés
+## Evals
 
-- `src/graphbrick/store.py`: a gráflogika (SQLite, rekurzív CTE-k, FTS5). MCP nélkül is használható.
-- `src/graphbrick/server.py`: vékony MCP réteg (`mcp` SDK 2.x, MCPServer) és az AI-nak szóló használati utasítás.
-- `tests/`: pytest tesztek.
+**Retrieval** (no LLM, fast): does search find the right brick, and does `get_context` return it in
+full?
 
-## Ötletek a folytatáshoz
+```powershell
+uv run python evals/retrieval.py --db path/to/graphbrick.db --questions questions.json --root path/to/project
+```
 
-- Token-mérés: ugyanazok a feladatok graphbrickkel és nélküle.
-- Vektoros keresés a belépési pont megtalálására (hibrid keresés).
-- Importáló: Markdown dokumentációból téglajavaslatok, emberi jóváhagyással.
+The questions file is a JSON list. Each question has an `id`, the `question`, the `relevant` brick
+ids that hold the answer, `in_graph: false` for a question the graph does not cover, an `expected`
+answer (used by the end-to-end judge) and optionally a `query`: the keywords an LLM would send. It reports hit@1, recall@5, full-text coverage, and how many questions got the weak-match
+warning.
+
+**End to end** (`claude -p`, costs usage): does Claude answer project questions better or cheaper
+with graphbrick? It runs every question with graphbrick, with graphbrick plus a "use the graph
+first" hint, and with file tools only; then a blind judge grades the answers.
+
+```powershell
+uv run python evals/agent.py run --project path/to/project --db graph-copy.db --questions questions.json --out runs.jsonl
+uv run python evals/agent.py judge --questions questions.json --runs runs.jsonl --out verdicts.json
+uv run python evals/agent.py report --questions questions.json --runs runs.jsonl --verdicts verdicts.json
+```
+
+Write tools are disallowed during the run; pass a copy of the graph anyway.
+
+## Layout
+
+- `src/graphbrick/store.py`: the graph logic (SQLite, recursive CTEs, FTS5). Usable without MCP.
+- `src/graphbrick/server.py`: thin MCP layer (`mcp` SDK 2.x, MCPServer) and the usage instructions for the AI.
+- `src/graphbrick/hooks.py`: the `graphbrick-stale` SessionStart hook.
+- `evals/`: retrieval and end-to-end evals.
+- `tests/`: pytest tests.
+
+## Ideas
+
+- Learn from the usage log: queries with no or weak hits point to missing bricks.
+- `graphbrick init`: set up the MCP server, the hook and the `CLAUDE.md` line in one step.
+- Importer: brick drafts from code or Markdown docs, with human approval.
+- Vector search to find the entry point (hybrid search), for questions that are near misses lexically.

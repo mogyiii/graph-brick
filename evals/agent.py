@@ -9,7 +9,7 @@ and records the answer, cost, tokens, turns and time. Nothing can be edited: wri
 and Bash are disallowed, and graphbrick runs on a copy of the graph if you pass one.
 Then `judge` lets a model grade every answer against the question's `expected`.
 
-  uv run python evals/agent.py run --project D:/Projects/Geldar --db graph-copy.db \\
+  uv run python evals/agent.py run --project path/to/project --db graph-copy.db \\
       --questions questions.json --out runs.jsonl [--ids q01,q02] [--jobs 4]
   uv run python evals/agent.py judge --questions questions.json --runs runs.jsonl --out verdicts.json
   uv run python evals/agent.py report --questions questions.json --runs runs.jsonl --verdicts verdicts.json
