@@ -3,6 +3,8 @@ name = "graphbrick"
 version = "0.1.0"
 description = "Layered knowledge-graph memory for LLMs, served over MCP"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = ["mcp>=2.3,<3"]
 

@@ -183,3 +183,7 @@ Write tools are disallowed during the run; pass a copy of the graph anyway.
 - `graphbrick init`: set up the MCP server, the hook and the `CLAUDE.md` line in one step.
 - Importer: brick drafts from code or Markdown docs, with human approval.
 - Vector search to find the entry point (hybrid search), for questions that are near misses lexically.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
