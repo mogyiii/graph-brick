@@ -63,9 +63,47 @@ def test_context_depth_limit(s):
 
 def test_context_budget_keeps_target_full(s):
     wall(s)
-    ctx = s.get_context("auth-flow", max_chars=120)
+    ctx = s.get_context("auth-flow", max_chars=400)
     assert "Login issues a JWT" in ctx
-    assert "body omitted" in ctx
+    assert "Not shown" in ctx or ctx.count("## ") == 5
+    assert len(ctx) <= 400
+
+
+def test_context_never_exceeds_budget(s):
+    wall(s)
+    for i in range(12):  # a wider wall with longer bodies
+        s.upsert_brick(f"Layer {i}", "word " * 60, id=f"layer-{i}", builds_on=["auth-flow"])
+    s.upsert_brick("Top", "the top brick", id="top", builds_on=[f"layer-{i}" for i in range(12)])
+    for budget in range(400, 4000, 137):
+        ctx = s.get_context("top", max_chars=budget)
+        assert len(ctx) <= budget, budget
+        assert "(top," in ctx
+
+
+def test_context_truncates_an_oversized_target(s):
+    s.upsert_brick("Huge", "x" * 5000, id="huge")
+    ctx = s.get_context("huge", max_chars=500)
+    assert len(ctx) <= 500 and "truncated" in ctx
+
+
+def test_hubs_give_way_to_relevant_bricks(s):
+    s.upsert_brick("Project overview", "What the project is. " * 10, id="overview")
+    for i in range(5):  # five bricks build on the overview: it is a hub
+        s.upsert_brick(f"Area {i}", "some area", id=f"area-{i}", builds_on=["overview"])
+    s.upsert_brick("Cookie format", "Session cookies are signed and expire after 30 minutes. " * 3,
+                   id="cookie-format")
+    s.upsert_brick("Session login", "How a login creates the session.", id="session-login",
+                   builds_on=["overview", "cookie-format"])
+    ctx = s.get_context("session-login", max_chars=600)
+    assert "Session cookies are signed" in ctx          # relevant prerequisite: full text
+    assert "What the project is" not in ctx             # the hub: listed by id only
+    assert "overview" in ctx.split("Not shown")[1]
+
+
+def test_get_context_returns_last_ids(s):
+    wall(s)
+    s.get_context("auth-flow")
+    assert set(s.last_ids) == {"tcp", "http", "jwt", "sessions", "auth-flow"}
 
 
 def test_context_by_free_text(s):
@@ -94,6 +132,48 @@ def test_search_ranks_title_and_ignores_accents(s):
     assert s.search("jwt")[0]["id"] == "jwt"
 
 
+def test_search_prefers_more_covered_terms_without_requiring_all(s):
+    s.upsert_brick("Városspawn szabályai", "A városközpont sosem kerül víz mellé.", id="spawn-rules")
+    s.upsert_brick("Hibalista", "A városközpont egyszer rossz helyre került.", id="bugs")
+    hits = s.search("városközpont spawn víz")
+    assert [h["id"] for h in hits] == ["spawn-rules", "bugs"]
+    assert hits[0]["matched"] == "3/3 terms" and hits[1]["matched"] == "1/3 terms"
+
+
+def test_search_matches_inflected_words(s):
+    s.upsert_brick("Admin jelszó", "Az admin parancsokhoz jelszó kell.", id="admin-pw")
+    assert s.search("jelszót")[0]["id"] == "admin-pw"
+    assert s.search("jelszava")[0]["id"] == "admin-pw"
+
+
+def test_search_ignores_question_words(s):
+    s.upsert_brick("Játéknap hossza", "Egy játéknap 120 másodperc.", id="day")
+    s.upsert_brick("Egy másik dolog", "Mennyi ideig tart, egy dolog.", id="noise")
+    assert s.search("mennyi ideig tart egy játéknap")[0]["id"] == "day"
+
+
+def test_resolve_keeps_only_best_matches(s):
+    s.upsert_brick("Session cookies", "signed session cookies", id="cookies")
+    s.upsert_brick("Session store", "where sessions live", id="store")
+    assert s.resolve("session cookies") == ["cookies"]
+
+
+def test_usage_log_and_stats(s):
+    wall(s)
+    s.get_context("auth-flow")
+    s.log_usage("get_context", {"topic": "auth-flow"}, "x" * 100, s.last_ids)
+    s.get_context("nothing like this")
+    s.log_usage("get_context", {"topic": "nothing like this"}, "Nothing found", s.last_ids)
+    s.search("jwt")
+    s.log_usage("search", {"query": "jwt"}, "[...]", s.last_ids)
+    st = s.usage_stats()
+    assert st["calls"] == 3
+    assert st["by_tool"]["get_context"] == {"calls": 2, "chars": 113, "empty": 1, "avg_chars": 56}
+    assert dict(st["most_served"])["jwt"] == 1
+    assert st["never_served"]["count"] == 0
+    assert st["empty_queries"] == [{"topic": "nothing like this", "tool": "get_context"}]
+
+
 def test_stale_source_detection(s, tmp_path):
     f = tmp_path / "auth.py"
     f.write_text("def login(): ...")
@@ -120,3 +200,10 @@ def test_overview(s):
     assert o["bricks"] == 5 and o["edges"]["builds_on"] == 5
     assert o["foundations"][0]["id"] == "tcp"
     assert o["top_tags"] == {"auth": 1, "security": 1}
+
+
+def test_close_match_beats_a_shared_short_stem(s):
+    s.upsert_brick("Játékos fiók", "A játékos fiókja és városa.", id="player")
+    s.upsert_brick("Játéknap", "Egy játéknap 120 s.", id="day")
+    assert [h["id"] for h in s.search("játéknap")][:2] == ["day", "player"]
+    assert s.resolve("mennyi ideig tart egy játéknap") == ["day"]

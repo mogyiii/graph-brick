@@ -11,6 +11,7 @@ bricks needed, foundations first, within a character budget.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import sqlite3
 import threading
@@ -31,6 +32,72 @@ EDGE_TYPES: dict[str, str] = {
 STRUCTURAL = ("builds_on", "part_of")
 
 BRICK_KINDS = ("concept", "api", "decision", "rule", "howto", "example", "fact", "doc")
+
+# get_context tuning
+MIN_CONTEXT_CHARS = 400
+HUB_MIN_DEPENDENTS = 5   # a brick this many others build on counts as a hub
+HUB_PENALTY = 1.5        # hubs rank as if they were this many layers further away
+OMITTED_RESERVE = 160    # room kept for the "Not shown" line
+TRUNCATED = " …[truncated; get_brick for the rest]"
+
+# Words that carry no topic in a question (Hungarian and English, accents folded).
+STOPWORDS = frozenset("""
+a az egy es is hogy mi mit mik mely melyik mennyi mennyit milyen mikor miert hol hova honnan
+hogyan ha nem de vagy van vannak volt lesz kell kene kellene lehet ez ezt azt ezek azok meg
+mar csak mint ami amit aki ideig tart adjak adj hozza uj ra re ban ben bol
+the an of to in on for and or is are was be how what why when where which who do does did
+with can should i my me it this that these those new add
+""".split())
+
+
+def fold(text: str) -> str:
+    """Lowercase and strip accents (á → a, ő → o), like the FTS tokenizer does."""
+    text = unicodedata.normalize("NFKD", text.lower())
+    return "".join(c for c in text if not unicodedata.combining(c))
+
+
+def query_terms(query: str) -> list[str]:
+    """Topic words of a query: folded, deduplicated, without stopwords."""
+    words = [w for w in re.findall(r"\w+", fold(query)) if w != "_"]
+    terms = [w for w in words if w not in STOPWORDS and len(w) > 1]
+    return list(dict.fromkeys(terms or words))
+
+
+def stem(term: str) -> str:
+    """Crude stem: drop the last letters of long words so inflected forms still match
+    as a prefix. Hungarian suffixes can change the end of the stem too (jelszó →
+    jelszava), so longer words lose more: jelszava → jelsz, jelszot → jelsz."""
+    if len(term) >= 8:
+        return term[:-3]
+    if len(term) >= 6:
+        return term[:-2]
+    if len(term) == 5:
+        return term[:-1]
+    return term
+
+
+def brick_text(row) -> set[str]:
+    """The folded words of a brick's id, title, body and tags."""
+    text = " ".join(str(row[k] or "") for k in ("id", "title", "body", "tags"))
+    return set(re.findall(r"\w+", fold(text.replace("-", " ").replace(",", " "))))
+
+
+def prefixes(term: str) -> tuple[str, str]:
+    """(close, loose) prefixes of a term: close drops one letter of a 5+ letter word,
+    loose is the crude stem. A close match is strong evidence; a loose one is weaker,
+    because a short stem also starts unrelated words (jatek… of jateknap / jatekos)."""
+    return (term[:-1] if len(term) >= 5 else term), stem(term)
+
+
+def coverage(terms: list[tuple[str, str]], words: set[str]) -> float:
+    """Query terms found in a brick: 1 for a close match, 0.5 for a loose one."""
+    score = 0.0
+    for close, loose in terms:
+        if any(w.startswith(close) for w in words):
+            score += 1.0
+        elif any(w.startswith(loose) for w in words):
+            score += 0.5
+    return score
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS bricks(
@@ -53,6 +120,15 @@ CREATE TABLE IF NOT EXISTS edges(
     PRIMARY KEY (src, dst, type)
 );
 CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst, type);
+CREATE TABLE IF NOT EXISTS usage_log(
+    id           INTEGER PRIMARY KEY,
+    ts           TEXT NOT NULL,
+    tool         TEXT NOT NULL,
+    args         TEXT NOT NULL DEFAULT '{}',
+    result_chars INTEGER NOT NULL,
+    brick_ids    TEXT NOT NULL DEFAULT '',
+    empty        INTEGER NOT NULL DEFAULT 0
+);
 """
 
 _FTS_SCHEMA = """
@@ -90,6 +166,7 @@ class BrickStore:
         self.db_path = str(db_path)
         self.root = Path(root) if root else Path.cwd()
         self._lock = threading.RLock()
+        self.last_ids: list[str] | None = None  # bricks the last read call returned, for the usage log
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
@@ -214,6 +291,7 @@ class BrickStore:
         out["in_edges"] = [dict(r) for r in self.conn.execute(
             "SELECT e.type, e.src AS id, b.title, e.note FROM edges e JOIN bricks b ON b.id=e.src"
             " WHERE e.dst=? ORDER BY e.type, e.src", (brick_id,))]
+        self.last_ids = [brick_id]
         return out
 
     def delete_brick(self, brick_id: str) -> dict:
@@ -282,28 +360,46 @@ class BrickStore:
             return {"removed": cur.rowcount}
 
     # ----------------------------------------------------------------- search
-    def search(self, query: str, limit: int = 10) -> list[dict]:
-        terms = re.findall(r"\w+", query, re.UNICODE)
+    def _search_scored(self, query: str, limit: int) -> tuple[list[dict], int]:
+        """Hits ranked by how many query terms they cover, then by bm25. Returns (hits, n_terms).
+
+        Each hit carries `covered` (see coverage()). Terms are matched as prefixes, so an
+        inflected word still finds its brick (jelszó / jelszót / jelszava).
+        """
+        terms = [prefixes(t) for t in query_terms(query)]
         if not terms:
-            return []
+            return [], 0
         if self.fts:
-            for joiner in (" AND ", " OR "):
-                match = joiner.join(f'"{t}"*' for t in terms)
-                rows = self.conn.execute(
-                    "SELECT b.id, b.title, b.kind, snippet(bricks_fts, 2, '[', ']', '…', 12) AS snippet"
-                    " FROM bricks_fts JOIN bricks b ON b.id = bricks_fts.id"
-                    " WHERE bricks_fts MATCH ? ORDER BY bm25(bricks_fts, 0, 5.0, 1.0, 3.0) LIMIT ?",
-                    (match, limit),
-                ).fetchall()
-                if rows:
-                    return [dict(r) for r in rows]
-            return []
-        like = [f"%{t}%" for t in terms]
-        cond = " OR ".join("(title LIKE ? OR body LIKE ? OR tags LIKE ? OR id LIKE ?)" for _ in terms)
-        args = [x for l in like for x in (l, l, l, l)]
-        return [dict(r) for r in self.conn.execute(
-            f"SELECT id, title, kind, substr(body,1,80) AS snippet FROM bricks WHERE {cond} LIMIT ?",
-            (*args, limit))]
+            match = " OR ".join(f'"{loose}"*' for _, loose in terms)
+            rows = self.conn.execute(
+                "SELECT b.id, b.title, b.kind, b.body, b.tags,"
+                " snippet(bricks_fts, 2, '[', ']', '…', 12) AS snippet,"
+                " bm25(bricks_fts, 0, 5.0, 1.0, 3.0) AS rank"
+                " FROM bricks_fts JOIN bricks b ON b.id = bricks_fts.id"
+                " WHERE bricks_fts MATCH ? ORDER BY rank LIMIT ?",
+                (match, max(200, limit * 5)),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT id, title, kind, body, tags, substr(body,1,80) AS snippet, 0 AS rank FROM bricks"
+            ).fetchall()
+        hits = []
+        for r in rows:
+            covered = coverage(terms, brick_text(r))
+            if covered:
+                hits.append({"id": r["id"], "title": r["title"], "kind": r["kind"],
+                             "snippet": r["snippet"], "covered": covered, "_rank": r["rank"]})
+        hits.sort(key=lambda h: (-h["covered"], h["_rank"], h["id"]))
+        for h in hits:
+            del h["_rank"]
+        return hits[:limit], len(terms)
+
+    def search(self, query: str, limit: int = 10) -> list[dict]:
+        hits, n = self._search_scored(query, limit)
+        for h in hits:
+            h["matched"] = f"{h.pop('covered'):g}/{n} terms"
+        self.last_ids = [h["id"] for h in hits]
+        return hits
 
     # -------------------------------------------------------------- traversal
     def _closure(self, seeds: list[str], depth: int, downward: bool) -> dict[str, int]:
@@ -347,9 +443,20 @@ class BrickStore:
         return order
 
     def resolve(self, target: str, max_seeds: int = 3) -> list[str]:
+        """A brick id as is; for free text, the hits that cover the most query terms."""
         if self._exists(target):
             return [target]
-        return [h["id"] for h in self.search(target, limit=max_seeds)]
+        hits, _ = self._search_scored(target, limit=10)
+        if not hits:
+            return []
+        best = hits[0]["covered"]
+        return [h["id"] for h in hits if h["covered"] == best][:max_seeds]
+
+    def _dependents_count(self, ids) -> dict[str, int]:
+        q = ",".join("?" * len(ids))
+        return {r[0]: r[1] for r in self.conn.execute(
+            f"SELECT dst, COUNT(*) FROM edges WHERE type IN ({','.join('?' * len(STRUCTURAL))})"
+            f" AND dst IN ({q}) GROUP BY dst", (*STRUCTURAL, *ids))}
 
     def get_context(
         self,
@@ -358,32 +465,41 @@ class BrickStore:
         max_chars: int = 6000,
         include_related: bool = True,
     ) -> str:
-        """Minimal, foundations-first context for a brick id or a free-text topic."""
+        """Minimal, foundations-first context for a brick id or a free-text topic.
+
+        The whole answer stays within max_chars. Full text goes to the bricks that matter
+        most: the targets, then prerequisites ranked by closeness and by how well they
+        match the topic. Hubs (bricks that many others build on, like a project overview)
+        are pushed back, because nearly every query reaches them. Bricks that do not fit
+        are listed by id only.
+        """
+        max_chars = max(max_chars, MIN_CONTEXT_CHARS)
         seeds = self.resolve(target)
         if not seeds:
+            self.last_ids = []
             return f"Nothing found for '{target}'. Try search() with other words, or overview()."
+        seed_rank = {b: i for i, b in enumerate(seeds)}
         dist = self._closure(seeds, depth, downward=True)
-        rows = {r["id"]: r for r in self.conn.execute(
-            f"SELECT * FROM bricks WHERE id IN ({','.join('?' * len(dist))})", tuple(dist))}
-        order = self._foundations_first(set(dist), dist)
+        ph = ",".join("?" * len(dist))
+        rows = {r["id"]: r for r in self.conn.execute(f"SELECT * FROM bricks WHERE id IN ({ph})", tuple(dist))}
 
-        # Spend the budget on the closest bricks first; the rest shown as headlines only.
-        full: set[str] = set()
-        used = 0
-        for bid in sorted(dist, key=lambda i: (dist[i], i)):
-            cost = len(rows[bid]["body"]) + len(rows[bid]["title"]) + 40
-            if used + cost <= max_chars or dist[bid] == 0 and not full:
-                full.add(bid)
-                used += cost
+        # Relevance of every brick in the closure to the topic (0..1).
+        topic = rows[target]["title"] + " " + rows[target]["tags"] if target in rows else target
+        terms = [prefixes(t) for t in query_terms(topic)]
+        rel = {bid: coverage(terms, brick_text(rows[bid])) / len(terms) if terms else 0.0 for bid in dist}
+        dependents = self._dependents_count(tuple(dist))
+
+        def priority(bid: str) -> tuple:
+            if dist[bid] == 0:
+                return (-1.0, seed_rank[bid], bid)
+            hub = HUB_PENALTY if dependents.get(bid, 0) >= HUB_MIN_DEPENDENTS else 0.0
+            return (dist[bid] + hub - rel[bid], 0, bid)
 
         superseded = {r["dst"]: r["src"] for r in self.conn.execute(
-            f"SELECT src, dst FROM edges WHERE type='supersedes' AND dst IN ({','.join('?' * len(dist))})",
-            tuple(dist))}
+            f"SELECT src, dst FROM edges WHERE type='supersedes' AND dst IN ({ph})", tuple(dist))}
         stale = {bid for bid in dist if self._is_stale(rows[bid])}
 
-        out = [f"# Context for: {target}",
-               f"{len(dist)} bricks, foundations first (depth <= {depth})."]
-        for bid in order:
+        def block(bid: str) -> str:
             r = rows[bid]
             flags = []
             if dist[bid] == 0:
@@ -393,31 +509,73 @@ class BrickStore:
             if bid in stale:
                 flags.append("SOURCE CHANGED, may be stale")
             flag = f" [{'; '.join(flags)}]" if flags else ""
-            head = f"\n## {r['title']} ({bid}, {r['kind']}){flag}"
-            if bid in full:
-                out.append(head)
-                if r["body"]:
-                    out.append(r["body"])
-                if r["source"]:
-                    out.append(f"source: {r['source']}")
-            else:
-                out.append(head + " - body omitted (budget); get_brick to read")
+            lines = [f"\n## {r['title']} ({bid}, {r['kind']}){flag}"]
+            if r["body"]:
+                lines.append(r["body"])
+            if r["source"]:
+                lines.append(f"source: {r['source']}")
+            return "\n".join(lines)
+
+        header = (f"# Context for: {target}\n"
+                  f"{len(dist)} bricks (depth <= {depth}); full text for the most relevant, foundations first.")
+        ranked = sorted(dist, key=priority)
+        blocks: dict[str, str] = {}
+        used = len(header)
+        for i, bid in enumerate(ranked):
+            text = block(bid)
+            reserve = OMITTED_RESERVE if i < len(ranked) - 1 else 0
+            if used + 1 + len(text) + reserve <= max_chars:
+                blocks[bid] = text
+                used += 1 + len(text)
+            elif not blocks and dist[bid] == 0:
+                # The target alone is over budget: cut it rather than return nothing.
+                room = max_chars - used - 1 - reserve - len(TRUNCATED)
+                blocks[bid] = text[:max(room, 0)] + TRUNCATED
+                used += 1 + len(blocks[bid])
+            elif len(text) <= max_chars // 2:
+                # Stop here: filling the rest with lower-ranked bricks would show a less
+                # relevant brick (often a hub) in full while this one is left out.
+                # Only an unusually large brick is skipped over.
+                break
+
+        order = self._foundations_first(set(blocks), dist)
+        out = header + "".join("\n" + blocks[b] for b in order)
+
+        def fit(line: str) -> bool:
+            nonlocal out
+            if len(out) + 1 + len(line) <= max_chars:
+                out += "\n" + line
+                return True
+            return False
+
+        omitted = [b for b in ranked if b not in blocks]
+        if omitted:
+            prefix = "\n## Not shown (get_brick to read): "
+            shown: list[str] = []
+            for k, bid in enumerate(omitted):
+                rest = len(omitted) - k - 1
+                tail = f", +{rest} more" if rest else ""
+                if len(out) + 1 + len(prefix) + len(", ".join(shown + [bid])) + len(tail) > max_chars:
+                    break
+                shown.append(bid)
+            more = len(omitted) - len(shown)
+            fit(prefix + ", ".join(shown) + (f", +{more} more" if more and shown else f"{more} bricks" if more else ""))
 
         if include_related:
             q = ",".join("?" * len(seeds))
-            rel = self.conn.execute(
-                f"""SELECT e.type, e.src, e.dst, b1.title AS st, b2.title AS dt FROM edges e
-                    JOIN bricks b1 ON b1.id=e.src JOIN bricks b2 ON b2.id=e.dst
+            rel_edges = self.conn.execute(
+                f"""SELECT e.type, e.src, e.dst FROM edges e
                     WHERE (e.src IN ({q}) OR e.dst IN ({q}))
                       AND NOT (e.type IN ('builds_on','part_of') AND e.src IN ({q}))
-                    ORDER BY e.type LIMIT 30""",
+                    ORDER BY e.type, e.src, e.dst LIMIT 30""",
                 (*seeds, *seeds, *seeds),
             ).fetchall()
-            if rel:
-                out.append("\n## Nearby (not expanded)")
-                for e in rel:
-                    out.append(f"- {e['src']} -{e['type']}-> {e['dst']}  ({e['st']} → {e['dt']})")
-        return "\n".join(out)
+            if rel_edges and fit("\n## Nearby (not expanded)"):
+                for e in rel_edges:
+                    if not fit(f"- {e['src']} -{e['type']}-> {e['dst']}"):
+                        break
+        self.last_ids = list(blocks)
+        return out
 
     def impact(self, brick_id: str, depth: int = 5) -> list[dict]:
         """Bricks that (transitively) build on brick_id: what to re-check if it changes."""
@@ -425,11 +583,59 @@ class BrickStore:
         dist = self._closure([brick_id], depth, downward=False)
         dist.pop(brick_id, None)
         if not dist:
+            self.last_ids = []
             return []
         rows = self.conn.execute(
             f"SELECT id, title, kind FROM bricks WHERE id IN ({','.join('?' * len(dist))})", tuple(dist))
-        return sorted(({**dict(r), "distance": dist[r["id"]]} for r in rows),
-                      key=lambda x: (x["distance"], x["id"]))
+        out = sorted(({**dict(r), "distance": dist[r["id"]]} for r in rows),
+                     key=lambda x: (x["distance"], x["id"]))
+        self.last_ids = [x["id"] for x in out]
+        return out
+
+    # ------------------------------------------------------------------ usage
+    def log_usage(self, tool: str, args: dict, result: str, brick_ids: list[str] | None) -> None:
+        """Record one tool call: what was asked, how big the answer was, which bricks it gave."""
+        empty = (result.startswith(("Nothing found", "Error:")) or result.strip() in ("[]", "{}")
+                 or brick_ids == [])
+        with self._lock, self.conn:
+            self.conn.execute(
+                "INSERT INTO usage_log(ts, tool, args, result_chars, brick_ids, empty) VALUES (?,?,?,?,?,?)",
+                (_now(), tool, json.dumps(args, ensure_ascii=False, default=str), len(result),
+                 ",".join(brick_ids or []), int(empty)),
+            )
+
+    def usage_stats(self, days: int | None = None, limit: int = 10) -> dict:
+        """What the log says about real use: calls per tool, answer sizes, popular and
+        never-served bricks, and queries that found nothing."""
+        where, args = "", []
+        if days:
+            cutoff = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() - days * 86400, timezone.utc)
+            where, args = "WHERE ts >= ?", [cutoff.isoformat(timespec="seconds")]
+        rows = self.conn.execute(f"SELECT * FROM usage_log {where} ORDER BY id", args).fetchall()
+        by_tool: dict[str, dict] = {}
+        served: dict[str, int] = {}
+        for r in rows:
+            t = by_tool.setdefault(r["tool"], {"calls": 0, "chars": 0, "empty": 0})
+            t["calls"] += 1
+            t["chars"] += r["result_chars"]
+            t["empty"] += r["empty"]
+            if r["tool"] in ("get_context", "get_brick"):
+                for bid in filter(None, r["brick_ids"].split(",")):
+                    served[bid] = served.get(bid, 0) + 1
+        for t in by_tool.values():
+            t["avg_chars"] = round(t["chars"] / t["calls"])
+        all_ids = [r[0] for r in self.conn.execute("SELECT id FROM bricks ORDER BY id")]
+        never = [b for b in all_ids if b not in served]
+        empties = [json.loads(r["args"]) | {"tool": r["tool"]} for r in rows
+                   if r["empty"] and r["tool"] in ("get_context", "search")][-limit:]
+        return {
+            "calls": len(rows),
+            "since": rows[0]["ts"] if rows else None,
+            "by_tool": by_tool,
+            "most_served": sorted(served.items(), key=lambda kv: (-kv[1], kv[0]))[:limit],
+            "never_served": {"count": len(never), "ids": never[:limit * 2]},
+            "empty_queries": empties,
+        }
 
     # -------------------------------------------------------------- staleness
     def _is_stale(self, row: sqlite3.Row) -> bool:

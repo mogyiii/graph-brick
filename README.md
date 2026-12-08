@@ -16,14 +16,15 @@ get_context("auth flow")
 
 | Eszköz | Mire jó |
 |---|---|
-| `get_context(topic, depth, max_chars)` | A fő lekérdezés: a téma és az előfeltételei, alapoktól felfelé. A kereten túli téglák csak címmel jelennek meg. |
-| `search(query)` | Teljes szöveges keresés (FTS5, ékezetfüggetlen). |
+| `get_context(topic, depth, max_chars)` | A fő lekérdezés: a téma és az előfeltételei, alapoktól felfelé. A teljes válasz a `max_chars` kereten belül marad. A kereten túli téglák csak azonosítóval szerepelnek. |
+| `search(query)` | Teljes szöveges keresés (FTS5, ékezetfüggetlen, egyszerű magyar szótövezéssel). A találatok aszerint rangsorolódnak, hány kérdésszót fednek le, nem kell mindegyiknek egyeznie. |
 | `get_brick(id)` | Egy tégla teljes tartalma a be- és kimenő éleivel. |
 | `add_brick(...)` | Új tégla, vagy meglévő frissítése (azonos `id` esetén). Rögtön megadhatók a `builds_on` / `part_of` kapcsolatok. |
 | `link` / `unlink` | Élek kezelése. Ciklust okozó strukturális élt a szerver elutasít. |
 | `impact(id)` | Mely téglák épülnek erre közvetlenül vagy közvetve, vagyis mit kell újranézni, ha ez változik. |
 | `overview()` | Méret, típusok, alaptéglák, címkék: gyors tájékozódás az AI-nak. |
 | `list_bricks`, `check_stale`, `delete_brick` | Listázás, elavulás-ellenőrzés, törlés. |
+| `usage_stats(days)` | A használati napló összesítése: hívások és válaszméretek eszközönként, a leggyakrabban és a soha ki nem adott téglák, valamint az eredmény nélküli lekérdezések (hiányzó tudás). |
 
 **Éltípusok:** `builds_on`, `part_of`, `example_of`, `supersedes`, `contradicts`, `related`.
 
@@ -31,6 +32,13 @@ get_context("auth flow")
 a szerver eltárolja a fájl ujjlenyomatát. Ha a fájl később megváltozik, a `get_context`
 `SOURCE CHANGED` jelzést tesz a téglára. Ha egy téglát egy másik `supersedes` éllel felvált,
 `OUTDATED` jelzést kap.
+
+**Mit kap teljes szöveggel a `get_context`:** először a célpont(ok), aztán az előfeltételek, közelség
+és a témához való illeszkedés szerint rangsorolva. A hubok (amelyekre legalább 5 tégla épül, például
+egy projekt-áttekintés) hátrébb kerülnek, mert szinte minden lekérdezés eléri őket.
+
+**Használati napló:** a szerver minden eszközhívást a `usage_log` táblába ír (eszköz, paraméterek,
+válaszméret, kiadott téglák). Kikapcsolás: `GRAPHBRICK_LOG=0`. Kiértékelés: `usage_stats`.
 
 ## Telepítés
 

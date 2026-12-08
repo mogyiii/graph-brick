@@ -4,12 +4,15 @@ Config (environment variables):
   GRAPHBRICK_DB    path of the SQLite file   (default: ./graphbrick.db)
   GRAPHBRICK_ROOT  folder that relative `source` paths are resolved against
                    (default: the folder of the database file)
+  GRAPHBRICK_LOG   set to 0 to stop recording tool calls in the usage_log table
+                   (default: on; see the usage_stats tool)
 """
 
 from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
@@ -54,12 +57,27 @@ def _ok(data) -> str:
     return json.dumps(data, ensure_ascii=False, indent=1)
 
 
+def _logging_on() -> bool:
+    return os.environ.get("GRAPHBRICK_LOG", "1").lower() not in ("0", "false", "no", "off")
+
+
 def _safe(fn, *args, **kwargs) -> str:
+    """Run a store call for the tool that called this; turn errors into text; log the call."""
+    caller = sys._getframe(1)
+    tool, tool_args = caller.f_code.co_name, dict(caller.f_locals)
+    st = store()
+    st.last_ids = None
     try:
         result = fn(*args, **kwargs)
+        text = result if isinstance(result, str) else _ok(result)
     except BrickError as e:
-        return f"Error: {e}"
-    return result if isinstance(result, str) else _ok(result)
+        text = f"Error: {e}"
+    if _logging_on() and tool != "usage_stats":
+        try:
+            st.log_usage(tool, tool_args, text, st.last_ids)
+        except Exception:  # the log must never break a tool
+            pass
+    return text
 
 
 @mcp.tool()
@@ -153,6 +171,16 @@ def check_stale() -> str:
 def delete_brick(id: str) -> str:
     """Delete a brick and its edges. Reports bricks that built on it."""
     return _safe(store().delete_brick, id)
+
+
+@mcp.tool()
+def usage_stats(days: int | None = None) -> str:
+    """How the graph has really been used: calls and answer sizes per tool, the bricks
+    served most and never, and queries that found nothing (gaps worth filling).
+
+    days: only the last N days (default: everything logged).
+    """
+    return _safe(store().usage_stats, days=days)
 
 
 def main() -> None:
