@@ -45,6 +45,8 @@ OMITTED_RESERVE = 160    # room kept for the "Not shown" line
 USER_MIN_REL = 0.3       # a brick building on a target joins the context if it matches the topic this well
 MIN_TERM_WEIGHT = 0.05   # floor for the IDF weight of a very common query word
 SEED_RATIO = 0.75        # free-text targets: hits scoring at least this share of the best
+SIMILAR_MIN = 1.0        # a new brick's title matches an existing brick this well -> name it as a possible duplicate
+SIMILAR_MAX = 3
 WEAK_MATCH = 0.35        # best hit covers less of the query weight than this -> warn: maybe not in the graph
 TRUNCATED = " …[truncated; get_brick for the rest]"
 
@@ -383,7 +385,25 @@ class BrickStore:
             for dst in part_of or []:
                 self._link(brick_id, dst, "part_of", "")
             row = self.conn.execute("SELECT id, version FROM bricks WHERE id=?", (brick_id,)).fetchone()
-            return {"id": row["id"], "version": row["version"], "created": created}
+            out = {"id": row["id"], "version": row["version"], "created": created}
+            if created:
+                similar = self._similar(brick_id, title)
+                if similar:
+                    out["similar"] = similar
+                    out["note"] = ("Existing bricks look like this one (planned ones too). If one of them"
+                                   " covers the same idea, update it (same id; a built plan -> status=built)"
+                                   " and delete this new brick.")
+            return out
+
+    def _similar(self, brick_id: str, title: str) -> list[dict]:
+        """Bricks whose text matches a new brick's title strongly: likely duplicates."""
+        hits, _ = self._search_scored(title, SIMILAR_MAX + 1, include_planned=True)
+        out = []
+        for h in hits:
+            if h["id"] != brick_id and h["strength"] >= SIMILAR_MIN:
+                status = self.conn.execute("SELECT status FROM bricks WHERE id=?", (h["id"],)).fetchone()[0]
+                out.append({"id": h["id"], "title": h["title"], "status": status})
+        return out[:SIMILAR_MAX]
 
     def get_brick(self, brick_id: str) -> dict:
         row = self._require(brick_id)

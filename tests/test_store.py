@@ -291,3 +291,13 @@ def test_old_database_gets_status_column(tmp_path):
     store = BrickStore(db, root=tmp_path)
     assert store.get_brick("a")["status"] == "built"
     store.close()
+
+
+def test_new_brick_names_similar_ones_incl_planned(s):
+    wall(s)
+    s.upsert_brick("OAuth Google login", "Plan: Google sign-in.", id="oauth-plan", status="planned")
+    r = s.upsert_brick("Google OAuth login", "Built: Google sign-in.")
+    assert r["created"] and [x["id"] for x in r["similar"]] == ["oauth-plan"]
+    assert r["similar"][0]["status"] == "planned" and "note" in r
+    assert "similar" not in s.upsert_brick("Rate limiting", "Token bucket per player.")
+    assert "similar" not in s.upsert_brick(id="oauth-plan", status="built")  # updates are not checked

@@ -40,7 +40,8 @@ How to use it well:
   the reason in a short clause; no filler ("Tick 100 ms. Slow tick > 80 ms ->
   log. Why: ..."). Use the words a reader would search for.
 - Prefer updating an existing brick (same id) over creating a near-duplicate;
-  search() first.
+  search(include_planned=true) first. If add_brick answers with `similar`,
+  check those bricks and merge into one.
 - If get_context starts with WEAK MATCH, the graph probably does not hold the
   answer: try other keywords once, then say it is not documented; do not
   answer from loosely related bricks.
