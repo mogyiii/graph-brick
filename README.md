@@ -34,7 +34,8 @@ get_context("auth flow")
 translate. So the server instructions ask the AI to write bricks in terse, telegraphic English and to
 search with 4–10 English keywords plus synonyms, whatever language the user speaks. On a real project
 graph (48 rephrased questions, `evals/retrieval.py`) this raised hit@1 from 0.38 to 0.90 and recall@5
-from 0.67 to 0.98, compared with Hungarian bricks and raw questions.
+from 0.67 to 0.98, compared with Hungarian bricks and raw questions. With the graph grown to 88 bricks
+it holds at hit@1 0.94 and recall@5 0.94 (60 questions, 46 of them answerable from the graph).
 
 **What `get_context` returns in full:** first the target(s), then their prerequisites, ranked by
 closeness and by fit to the topic. Bricks that build directly on the target are added when they are
@@ -43,8 +44,8 @@ pushed back, because nearly every query reaches them.
 
 **Weak match:** if the best brick covers less than 35% of the query's weight, `get_context` starts with
 a `WEAK MATCH` warning: the answer is probably not in the graph, so the AI should say so rather than
-guess, or try other keywords once. On the test project it flags 9 of 15 questions the graph does not
-cover, and 1 of 45 that it does.
+guess, or try other keywords once. On the test project it flags 7 of 14 questions the graph does not
+cover, and 1 of 46 that it does.
 
 **Staleness:** a brick's `source` can be one reference or a list, and the server stores a
 fingerprint of each local one:
@@ -109,9 +110,9 @@ Before reading files to answer a question about this project, call graphbrick `g
 with 4–10 English keywords. Fall back to the files only if the graph has no answer.
 ```
 
-In our end-to-end test (`evals/agent.py`), Claude without such a hint never used the graph. With it,
-it used the graph on every question, answered all 15 in-graph questions correctly, and needed about
-25% less cost and 40% fewer turns than reading the files.
+Without such a line Claude never used the graph in our end-to-end test (`evals/agent.py`). With this
+block in the project's `CLAUDE.md` and nothing else, it used the graph on all 20 questions, answered all 16 in-graph questions correctly (files only: 13 correct, 3 partial), and
+needed 22% less cost and 43% fewer turns than reading the files. See [Evals](#evals).
 
 ## Flag outdated bricks at session start
 
@@ -192,6 +193,23 @@ uv run python evals/agent.py report --questions questions.json --runs runs.jsonl
 ```
 
 Write tools are disallowed during the run; pass a copy of the graph anyway.
+
+Latest result, on a game project's graph (88 bricks; 20 questions, of which 16 are answerable from
+the graph and 4 are not; Claude Sonnet; 2026-12):
+
+| In-graph questions (16) | Files only | graphbrick (`CLAUDE.md` block) | graphbrick + hint |
+|---|---|---|---|
+| Correct / partial | 13 / 3 | **16 / 0** | 14 / 2 |
+| Cost per question | $0.214 | **$0.168** | $0.170 |
+| Turns | 6.9 | **3.9** | 3.8 |
+| Time | 34 s | **22 s** | 21 s |
+| Output tokens | 1803 | **713** | 692 |
+| Used the graph | – | 16/16 | 16/16 |
+
+The "hint" condition adds a system-prompt line telling Claude to use the graph first; with the
+`CLAUDE.md` block already in place it adds nothing. On the 4 questions the project does not document,
+all three conditions said so on every one, at about the same cost. An earlier
+run, before the `CLAUDE.md` block, showed the same savings with the hint and no graph use without it.
 
 ## Layout
 
