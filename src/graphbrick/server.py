@@ -149,7 +149,8 @@ def add_brick(
             "docs/rules.md#heading" (one section), "src/sim.cs#MaxDepth" (lines naming a
             symbol), or a URL. Local ones are fingerprinted, so a later change marks the
             brick as possibly stale. Prefer a section or symbol over a big file, and list
-            every file whose change would make the brick wrong.
+            every file whose change would make the brick wrong. Folders are not tracked:
+            if the reply has `untracked_sources`, fix those references.
     builds_on: ids of prerequisite bricks. part_of: ids of bricks this is a component of.
     status: built (default) | planned (a milestone or design not built yet; hidden
             from search and get_context unless asked for).

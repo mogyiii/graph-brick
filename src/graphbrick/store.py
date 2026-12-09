@@ -275,10 +275,11 @@ def md_section(text: str, anchor: str) -> str | None:
     lines = text.splitlines()
     headings, fence = [], False  # (line index, level, slug)
     for i, line in enumerate(lines):
+        line = re.sub(r"^(?:\s{0,3}>)+", "", line)  # headings and fences may sit in a blockquote
         if line.lstrip().startswith(("```", "~~~")):
             fence = not fence
             continue
-        m = None if fence else re.match(r"^(#{1,6})\s+(.*?)\s*#*\s*$", line)
+        m = None if fence else re.match(r"^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$", line)
         if m:
             headings.append((i, len(m.group(1)), anchor_slug(m.group(2))))
     chosen = (next((h for h in headings if h[2] == want), None)
@@ -371,11 +372,11 @@ class BrickStore:
         if re.match(r"^[a-z][a-z0-9+.-]*://", src, re.I):
             return None, None
         path, _, anchor = src.partition("#")
-        path = re.sub(r":\d+(-\d+)?$", "", path.strip())
+        path = re.sub(r":\d+(-\d+)?$", "", path.strip().strip("\"'`"))
         p = Path(path)
         if not p.is_absolute():
             p = self.root / p
-        return p, anchor.strip() or None
+        return p, anchor.strip().strip("\"'`") or None
 
     def _fingerprint(self, src: str, raw: bool = False) -> tuple[str | None, str]:
         """(hash, problem) of one source. hash None = nothing to track;
@@ -533,7 +534,27 @@ class BrickStore:
                     out["note"] = ("Existing bricks look like this one (planned ones too). If one of them"
                                    " covers the same idea, update it (same id; a built plan -> status=built)"
                                    " and delete this new brick.")
+            if source is not None:
+                untracked = self.source_problems(source)
+                if untracked:
+                    out["untracked_sources"] = untracked
             return out
+
+    def source_problems(self, source: str | list[str] | None) -> list[str]:
+        """Local sources that cannot be tracked for staleness, each with the reason."""
+        out = []
+        for src in split_sources(norm_source(source)):
+            p, anchor = self._source_path(src)
+            if p is None:
+                continue  # URL: not tracked on purpose
+            if p.is_dir():
+                out.append(f"{src}: a folder, not tracked. List the files that matter instead"
+                           " (file, file#Symbol or doc.md#section).")
+            elif not p.is_file():
+                out.append(f"{src}: no such file (paths are relative to the project root). Fix the path.")
+            elif anchor and self._fingerprint(src)[1] == "anchor":
+                out.append(f"{src}: no Markdown heading / no line naming '{anchor}' in the file. Fix the anchor.")
+        return out
 
     def _similar(self, brick_id: str, title: str) -> list[dict]:
         """Bricks whose text matches a new brick's title strongly: likely duplicates."""

@@ -413,3 +413,27 @@ def test_raw_whole_file_hashes_are_migrated_per_source(tmp_path):
     assert [(x["id"], x["source"]) for x in stale] == [("half", "changed.txt")]
     assert store.conn.execute("PRAGMA user_version").fetchone()[0] == 2
     store.close()
+
+
+def test_add_brick_names_sources_it_cannot_track(tmp_path, s):
+    (tmp_path / "ctrl").mkdir()
+    (tmp_path / "a.cs").write_text("class A { int MaxDepth = 3; }\n")
+    (tmp_path / "r.md").write_text("# Rules\n\ntext\n")
+    out = s.upsert_brick("A", "x", id="a", source=["a.cs#MaxDepth", "r.md#rules", "https://x.org", "ctrl"])
+    assert [u.split(":")[0] for u in out["untracked_sources"]] == ["ctrl"]
+    out = s.upsert_brick(id="a", source=["a.cs#Nope", "r.md#nope", "gone.cs"])
+    assert [u.split(":")[0] for u in out["untracked_sources"]] == ["a.cs#Nope", "r.md#nope", "gone.cs"]
+    out = s.upsert_brick(id="a", source="a.cs")
+    assert "untracked_sources" not in out
+    assert "untracked_sources" not in s.upsert_brick(id="a", body="y")  # source not given
+
+
+def test_blockquote_headings_and_quoted_paths(tmp_path, s):
+    from graphbrick.store import md_section
+    doc = "# Log\n\n> # 🐛 Sweep found ghosts — 2026-11-09\n> body\n\n> # ✅ Next — 2026-11-10\n> more\n"
+    assert md_section(doc, "🐛 Sweep found ghosts — 2026-11-09") == "> # 🐛 Sweep found ghosts — 2026-11-09\n> body\n"
+    (tmp_path / "f.md").write_text(doc, encoding="utf-8")
+    (tmp_path / "p.yml").write_text("on: push\n")
+    out = s.upsert_brick("A", "x", id="a", source=["f.md#sweep-found-ghosts", '"p.yml"'])
+    assert "untracked_sources" not in out
+    assert "-" not in s.conn.execute("SELECT source_hash FROM bricks WHERE id='a'").fetchone()[0].split(";")

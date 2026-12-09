@@ -56,6 +56,7 @@ fingerprint of each local one:
 | `docs/rules.md#combat` | one Markdown section: its heading up to the next heading of the same level. The anchor may be the start of the heading (`#v20-addendum` for "v2.0 Addendum (2026-11-18) — …") |
 | `src/sim.cs#MaxDepth` | the lines of a code file that name the symbol |
 | `https://…` | not tracked |
+| a folder | not tracked: `add_brick` answers with `untracked_sources` (also for a missing file or an anchor that is not in the file), so the writer can fix the reference |
 
 If a fingerprint changes later, `get_context` marks the brick `SOURCE CHANGED`, and `check_stale` says
 which source changed (or that a file, section or symbol is gone). Line endings do not count, so a git
