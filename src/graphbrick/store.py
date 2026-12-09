@@ -33,6 +33,9 @@ EDGE_TYPES: dict[str, str] = {
 STRUCTURAL = ("builds_on", "part_of")
 
 BRICK_KINDS = ("concept", "api", "decision", "rule", "howto", "example", "fact", "doc")
+# built: describes what exists. planned: a feature not built yet (milestone, design);
+# hidden from search and get_context unless asked for, so it is never taken as fact.
+STATUSES = ("built", "planned")
 
 # get_context tuning
 MIN_CONTEXT_CHARS = 400
@@ -196,6 +199,7 @@ CREATE TABLE IF NOT EXISTS bricks(
     id          TEXT PRIMARY KEY,
     title       TEXT NOT NULL,
     kind        TEXT NOT NULL DEFAULT 'concept',
+    status      TEXT NOT NULL DEFAULT 'built',
     body        TEXT NOT NULL DEFAULT '',
     tags        TEXT NOT NULL DEFAULT '',
     source      TEXT,
@@ -266,6 +270,9 @@ class BrickStore:
         if self.db_path != ":memory:":
             self.conn.execute("PRAGMA journal_mode = WAL")
         self.conn.executescript(_SCHEMA)
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(bricks)")}
+        if "status" not in cols:  # database from before planned bricks
+            self.conn.execute("ALTER TABLE bricks ADD COLUMN status TEXT NOT NULL DEFAULT 'built'")
         try:
             self.conn.executescript(_FTS_SCHEMA)
             self.fts = True
@@ -330,11 +337,14 @@ class BrickStore:
         source: str | None = None,
         builds_on: list[str] | None = None,
         part_of: list[str] | None = None,
+        status: str | None = None,
     ) -> dict:
         """Create a brick, or update the given fields of an existing one."""
         with self._lock, self.conn:
             if kind is not None and kind not in BRICK_KINDS:
                 raise BrickError(f"Unknown kind '{kind}'. Use one of: {', '.join(BRICK_KINDS)}")
+            if status is not None and status not in STATUSES:
+                raise BrickError(f"Unknown status '{status}'. Use one of: {', '.join(STATUSES)}")
             brick_id = id or (slugify(title) if title else None)
             if not brick_id:
                 raise BrickError("Give either an id (to update) or a title (to create).")
@@ -344,9 +354,9 @@ class BrickStore:
                 if not title:
                     raise BrickError(f"No brick '{brick_id}' yet; a title is needed to create it.")
                 self.conn.execute(
-                    "INSERT INTO bricks(id,title,kind,body,tags,source,source_hash,created_at,updated_at)"
-                    " VALUES (?,?,?,?,?,?,?,?,?)",
-                    (brick_id, title, kind or "concept", body or "", _norm_tags(tags),
+                    "INSERT INTO bricks(id,title,kind,status,body,tags,source,source_hash,created_at,updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (brick_id, title, kind or "concept", status or "built", body or "", _norm_tags(tags),
                      source, self._hash_source(source), now, now),
                 )
                 created = True
@@ -354,10 +364,10 @@ class BrickStore:
                 fields = {
                     "title": title, "kind": kind, "body": body,
                     "tags": _norm_tags(tags) if tags is not None else None,
-                    "source": source,
+                    "source": source, "status": status,
                 }
                 fields = {k: v for k, v in fields.items() if v is not None}
-                if source is not None or (fields and existing["source"]):
+                if source is not None or (set(fields) - {"status"} and existing["source"]):
                     # Re-hash: the writer has (re)checked the brick against its source.
                     fields["source_hash"] = self._hash_source(source if source is not None else existing["source"])
                 if fields:
@@ -397,8 +407,12 @@ class BrickStore:
                 self.conn.execute("DELETE FROM bricks_fts WHERE id=?", (brick_id,))
             return {"deleted": brick_id, "orphaned_dependents": dependents}
 
-    def list_bricks(self, kind: str | None = None, tag: str | None = None, limit: int = 50) -> list[dict]:
-        sql, args = "SELECT id, title, kind, tags FROM bricks WHERE 1=1", []
+    def list_bricks(self, kind: str | None = None, tag: str | None = None, limit: int = 50,
+                    status: str | None = None) -> list[dict]:
+        sql, args = "SELECT id, title, kind, status, tags FROM bricks WHERE 1=1", []
+        if status:
+            sql += " AND status=?"
+            args.append(status)
         if kind:
             sql += " AND kind=?"
             args.append(kind)
@@ -453,7 +467,7 @@ class BrickStore:
             return {"removed": cur.rowcount}
 
     # ----------------------------------------------------------------- search
-    def _search_scored(self, query: str, limit: int) -> tuple[list[dict], int]:
+    def _search_scored(self, query: str, limit: int, include_planned: bool = False) -> tuple[list[dict], int]:
         """Hits ranked by how many query terms they cover, then by bm25. Returns (hits, n_terms).
 
         Each hit carries `covered` (see coverage()). Terms are matched as prefixes, so an
@@ -465,7 +479,7 @@ class BrickStore:
         if self.fts:
             match = " OR ".join(fts_term(loose) for _, loose in terms)
             rows = self.conn.execute(
-                "SELECT b.id, b.title, b.kind, b.body, b.tags,"
+                "SELECT b.id, b.title, b.kind, b.status, b.body, b.tags,"
                 " snippet(bricks_fts, 2, '[', ']', '…', 12) AS snippet,"
                 " bm25(bricks_fts, 0, 5.0, 1.0, 3.0) AS rank"
                 " FROM bricks_fts JOIN bricks b ON b.id = bricks_fts.id"
@@ -474,17 +488,21 @@ class BrickStore:
             ).fetchall()
         else:
             rows = self.conn.execute(
-                "SELECT id, title, kind, body, tags, substr(body,1,80) AS snippet, 0 AS rank FROM bricks"
+                "SELECT id, title, kind, status, body, tags, substr(body,1,80) AS snippet, 0 AS rank FROM bricks"
             ).fetchall()
         weights = self._term_weights(terms, None if self.fts else rows)
         hits = []
         for r in rows:
+            if r["status"] == "planned" and not include_planned:
+                continue
             words = brick_text(r)
             covered = coverage(terms, words, weights, brick_head(r))
             if covered:
                 hits.append({"id": r["id"], "title": r["title"], "kind": r["kind"],
                              "snippet": r["snippet"], "covered": covered,
                              "terms": matched(terms, words), "_rank": r["rank"]})
+                if r["status"] == "planned":
+                    hits[-1]["status"] = "planned"
         hits.sort(key=lambda h: (-h["covered"], h["_rank"], h["id"]))
         total = sum(w for w, _ in weights) or 1.0
         for h in hits:
@@ -510,8 +528,8 @@ class BrickStore:
 
         return [(idf(close), idf(loose)) for close, loose in terms]
 
-    def search(self, query: str, limit: int = 10) -> list[dict]:
-        hits, n = self._search_scored(query, limit)
+    def search(self, query: str, limit: int = 10, include_planned: bool = False) -> list[dict]:
+        hits, n = self._search_scored(query, limit, include_planned)
         for h in hits:
             h["score"] = round(h.pop("covered"), 2)
             h["strength"] = round(h["strength"], 2)
@@ -560,12 +578,12 @@ class BrickStore:
             done.add(ready[0])
         return order
 
-    def resolve(self, target: str, max_seeds: int = 3) -> list[str]:
-        """A brick id as is; for free text, the hits that cover the most query terms."""
+    def resolve(self, target: str, max_seeds: int = 3, include_planned: bool = False) -> list[str]:
+        """A brick id as is (planned or not); for free text, the hits that cover the most query terms."""
         self.match_strength = None
         if self._exists(target):
             return [target]
-        hits, _ = self._search_scored(target, limit=10)
+        hits, _ = self._search_scored(target, limit=10, include_planned=include_planned)
         if not hits:
             return []
         self.match_strength = hits[0]["strength"]
@@ -584,6 +602,7 @@ class BrickStore:
         depth: int = 3,
         max_chars: int = 6000,
         include_related: bool = True,
+        include_planned: bool = False,
     ) -> str:
         """Minimal, foundations-first context for a brick id or a free-text topic.
 
@@ -591,10 +610,11 @@ class BrickStore:
         most: the targets, then prerequisites ranked by closeness and by how well they
         match the topic. Hubs (bricks that many others build on, like a project overview)
         are pushed back, because nearly every query reaches them. Bricks that do not fit
-        are listed by id only.
+        are listed by id only. Planned bricks (not built yet) are left out unless
+        include_planned is set or the target names one by id.
         """
         max_chars = max(max_chars, MIN_CONTEXT_CHARS)
-        seeds = self.resolve(target)
+        seeds = self.resolve(target, include_planned=include_planned)
         if not seeds:
             self.last_ids = []
             return f"Nothing found for '{target}'. Try search() with other words, or overview()."
@@ -609,6 +629,11 @@ class BrickStore:
         ph = ",".join("?" * (len(dist) + len(users)))
         rows = {r["id"]: r for r in self.conn.execute(
             f"SELECT * FROM bricks WHERE id IN ({ph})", (*dist, *users))}
+        if not include_planned:
+            for bid in [b for b, r in rows.items() if r["status"] == "planned" and dist.get(b) != 0]:
+                del rows[bid]
+                dist.pop(bid, None)
+                users.discard(bid)
 
         # Relevance of every brick in the closure to the topic (0..1).
         topic = rows[target]["title"] + " " + rows[target]["tags"] if target in rows else target
@@ -636,6 +661,8 @@ class BrickStore:
             flags = []
             if dist[bid] == 0:
                 flags.append("TARGET")
+            if r["status"] == "planned":
+                flags.append("PLANNED, not built yet")
             if bid in users:
                 flags.append("builds on the target")
             if bid in superseded:
@@ -705,8 +732,10 @@ class BrickStore:
                 f"""SELECT e.type, e.src, e.dst FROM edges e
                     WHERE (e.src IN ({q}) OR e.dst IN ({q}))
                       AND NOT (e.type IN ('builds_on','part_of') AND e.src IN ({q}))
+                      AND (? OR NOT EXISTS (SELECT 1 FROM bricks p WHERE p.id IN (e.src, e.dst)
+                                            AND p.status = 'planned' AND p.id NOT IN ({q})))
                     ORDER BY e.type, e.src, e.dst LIMIT 30""",
-                (*seeds, *seeds, *seeds),
+                (*seeds, *seeds, *seeds, int(include_planned), *seeds),
             ).fetchall()
             if rel_edges and fit("\n## Nearby (not expanded)"):
                 for e in rel_edges:
@@ -797,6 +826,7 @@ class BrickStore:
     def overview(self, limit: int = 15) -> dict:
         c = self.conn
         kinds = {r[0]: r[1] for r in c.execute("SELECT kind, COUNT(*) FROM bricks GROUP BY kind")}
+        statuses = {r[0]: r[1] for r in c.execute("SELECT status, COUNT(*) FROM bricks GROUP BY status")}
         edges = {r[0]: r[1] for r in c.execute("SELECT type, COUNT(*) FROM edges GROUP BY type")}
         foundations = [dict(r) for r in c.execute(
             """SELECT b.id, b.title, COUNT(e.src) AS built_on_by FROM bricks b
@@ -811,6 +841,7 @@ class BrickStore:
         return {
             "bricks": sum(kinds.values()),
             "by_kind": kinds,
+            "by_status": statuses,
             "edges": edges,
             "foundations": foundations,
             "top_tags": dict(top_tags),

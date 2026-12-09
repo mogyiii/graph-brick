@@ -17,7 +17,7 @@ from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 
-from .store import BRICK_KINDS, EDGE_TYPES, BrickError, BrickStore
+from .store import BRICK_KINDS, EDGE_TYPES, STATUSES, BrickError, BrickStore
 
 INSTRUCTIONS = f"""\
 graphbrick is a layered knowledge graph. Knowledge is stored as small "bricks"
@@ -46,8 +46,13 @@ How to use it well:
   answer from loosely related bricks.
 - If get_context flags a brick as OUTDATED or SOURCE CHANGED, verify it against
   the source and update it.
+- Plans (milestones, designs not built yet) go in bricks with status="planned".
+  They are hidden from search and get_context unless include_planned=true, so
+  they are never mistaken for existing code. When the feature is built, rewrite
+  the brick to match what was built and set status="built".
 
 Edge types: {", ".join(EDGE_TYPES)}. Brick kinds: {", ".join(BRICK_KINDS)}.
+Statuses: {", ".join(STATUSES)}.
 """
 
 mcp = MCPServer("graphbrick", instructions=INSTRUCTIONS)
@@ -92,21 +97,27 @@ def _safe(fn, *args, **kwargs) -> str:
 
 
 @mcp.tool()
-def get_context(topic: str, depth: int = 3, max_chars: int = 6000, include_related: bool = True) -> str:
+def get_context(topic: str, depth: int = 3, max_chars: int = 6000, include_related: bool = True,
+                include_planned: bool = False) -> str:
     """Get the minimal knowledge needed for a topic, foundations first.
 
     topic: a brick id, or English keywords (the best matching bricks are used as targets).
     depth: how many prerequisite layers to follow down.
     max_chars: size budget; bricks beyond it are listed by title only.
+    include_planned: also use planned bricks (features not built yet), e.g. when
+                     starting work on a milestone.
     """
     return _safe(store().get_context, topic, depth=depth, max_chars=max_chars,
-                 include_related=include_related)
+                 include_related=include_related, include_planned=include_planned)
 
 
 @mcp.tool()
-def search(query: str, limit: int = 10) -> str:
-    """Keyword search over brick titles, bodies and tags (use English keywords). Returns ids and snippets."""
-    return _safe(store().search, query, limit=limit)
+def search(query: str, limit: int = 10, include_planned: bool = False) -> str:
+    """Keyword search over brick titles, bodies and tags (use English keywords). Returns ids and snippets.
+
+    include_planned: also return planned bricks (features not built yet).
+    """
+    return _safe(store().search, query, limit=limit, include_planned=include_planned)
 
 
 @mcp.tool()
@@ -125,6 +136,7 @@ def add_brick(
     source: str | None = None,
     builds_on: list[str] | None = None,
     part_of: list[str] | None = None,
+    status: str | None = None,
 ) -> str:
     """Create a brick, or update an existing one (pass its id; only given fields change).
 
@@ -133,9 +145,11 @@ def add_brick(
     source: where this comes from, e.g. "src/auth.py:40" or a URL. Local files are
             fingerprinted so later changes mark the brick as possibly stale.
     builds_on: ids of prerequisite bricks. part_of: ids of bricks this is a component of.
+    status: built (default) | planned (a milestone or design not built yet; hidden
+            from search and get_context unless asked for).
     """
     return _safe(store().upsert_brick, title, body, id=id, kind=kind, tags=tags,
-                 source=source, builds_on=builds_on, part_of=part_of)
+                 source=source, builds_on=builds_on, part_of=part_of, status=status)
 
 
 @mcp.tool()
@@ -167,9 +181,10 @@ def overview() -> str:
 
 
 @mcp.tool()
-def list_bricks(kind: str | None = None, tag: str | None = None, limit: int = 50) -> str:
-    """List brick ids and titles, optionally filtered by kind or tag."""
-    return _safe(store().list_bricks, kind=kind, tag=tag, limit=limit)
+def list_bricks(kind: str | None = None, tag: str | None = None, limit: int = 50,
+                status: str | None = None) -> str:
+    """List brick ids and titles, optionally filtered by kind, tag or status (built | planned)."""
+    return _safe(store().list_bricks, kind=kind, tag=tag, limit=limit, status=status)
 
 
 @mcp.tool()

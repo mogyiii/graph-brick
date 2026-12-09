@@ -19,11 +19,11 @@ get_context("auth flow")
 | `get_context(topic, depth, max_chars)` | The main query: the topic and its prerequisites, foundations first. The whole answer stays within `max_chars`; bricks past the budget are listed by id only. |
 | `search(query)` | Keyword search (FTS5, accent-insensitive, IDF-weighted). Hits are ranked by how much of the query they cover; not every word has to match. Accented (Hungarian) words also get simple suffix stripping. |
 | `get_brick(id)` | One brick in full, with its incoming and outgoing edges. |
-| `add_brick(...)` | Add a brick, or update one with the same `id`. `builds_on` / `part_of` links can be given at once. |
+| `add_brick(...)` | Add a brick, or update one with the same `id`. `builds_on` / `part_of` links can be given at once. `status="planned"` marks a feature that is not built yet. |
 | `link` / `unlink` | Manage edges. A structural edge that would create a cycle is refused. |
 | `impact(id)` | Which bricks build on this one, directly or indirectly: what to review when it changes. |
 | `overview()` | Size, types, foundation bricks, tags: a quick orientation for the AI. |
-| `list_bricks`, `check_stale`, `delete_brick` | List, check for outdated sources, delete. |
+| `list_bricks`, `check_stale`, `delete_brick` | List (filter by kind, tag or status), check for outdated sources, delete. |
 | `usage_stats(days)` | Summary of the usage log: calls and answer sizes per tool, the most and never served bricks, and queries that found nothing (missing knowledge). |
 
 **Edge types:** `builds_on`, `part_of`, `example_of`, `supersedes`, `contradicts`, `related`.
@@ -50,6 +50,15 @@ cover, and 1 of 45 that it does.
 stores the file's hash. If the file changes later, `get_context` marks the brick `SOURCE CHANGED`.
 Re-saving the brick with the same source (`add_brick(id=..., source=...)`) re-hashes the file and
 marks it verified. A brick replaced by another through a `supersedes` edge is marked `OUTDATED`.
+
+**Planned bricks:** a milestone or design that is not built yet goes in a brick with
+`status="planned"`. It can link to the built bricks it will rest on, so when work on it starts,
+`get_context(topic, include_planned=True)` returns the plan with its foundations, and `impact` on a
+built brick shows which plans depend on it. Planned bricks stay out of `search` and `get_context`
+unless `include_planned` is set or the topic is the brick's id; then they are flagged `PLANNED`. This
+keeps the AI from taking a plan for existing code. Keep them short (decisions, constraints,
+dependencies) and point `source` at the milestone doc. When the feature is built, rewrite the brick to
+match what was built and set `status="built"`.
 
 **Usage log:** every tool call is written to the `usage_log` table (tool, arguments, answer size,
 bricks served). Turn it off with `GRAPHBRICK_LOG=0`. Read it with `usage_stats`.

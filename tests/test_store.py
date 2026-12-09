@@ -250,3 +250,44 @@ def test_weak_match_warning(s):
     weak = s.get_context("tcp horse breeding stable saddle")
     assert "WEAK MATCH" in weak and "(tcp," in weak
     assert "WEAK MATCH" not in s.get_context("jwt")  # an id is never weak
+
+
+def test_planned_bricks_hidden_unless_asked(s):
+    wall(s)
+    s.upsert_brick("OAuth login", "Planned: Google sign-in on top of the auth flow.", id="oauth",
+                   status="planned", builds_on=["auth-flow"])
+    assert "oauth" not in [h["id"] for h in s.search("oauth google sign-in")]
+    hits = s.search("oauth google sign-in", include_planned=True)
+    assert hits[0]["id"] == "oauth" and hits[0]["status"] == "planned"
+    # A built target does not pull in the plan that builds on it.
+    assert "oauth" not in s.get_context("auth-flow")
+    # Asked for: shown and flagged, with its built foundations.
+    ctx = s.get_context("oauth google sign-in", include_planned=True)
+    assert "PLANNED, not built yet" in ctx and "(jwt, concept)" in ctx
+    # Named by id: always shown.
+    assert "PLANNED" in s.get_context("oauth")
+    assert [b["id"] for b in s.list_bricks(status="planned")] == ["oauth"]
+    assert s.overview()["by_status"] == {"built": 5, "planned": 1}
+
+
+def test_planned_brick_becomes_built(s):
+    s.upsert_brick("OAuth login", "Plan.", id="oauth", status="planned")
+    s.upsert_brick(id="oauth", body="Built: Google sign-in.", status="built")
+    assert s.search("oauth google")[0]["id"] == "oauth"
+    with pytest.raises(BrickError):
+        s.upsert_brick(id="oauth", status="someday")
+
+
+def test_old_database_gets_status_column(tmp_path):
+    import sqlite3
+    db = tmp_path / "old.db"
+    c = sqlite3.connect(db)
+    c.execute("CREATE TABLE bricks(id TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'concept',"
+              " body TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '', source TEXT, source_hash TEXT,"
+              " version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
+    c.execute("INSERT INTO bricks(id,title,created_at,updated_at) VALUES ('a','A','t','t')")
+    c.commit()
+    c.close()
+    store = BrickStore(db, root=tmp_path)
+    assert store.get_brick("a")["status"] == "built"
+    store.close()
