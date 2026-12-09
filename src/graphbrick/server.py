@@ -35,7 +35,9 @@ How to use it well:
 - Call overview() once to see what the graph covers.
 - When you learn something durable (a design decision, how a module works, a
   rule, a gotcha), save it with add_brick: one idea per brick, a `source`
-  (file path, file:line or URL) and `builds_on` links to prerequisites.
+  and `builds_on` links to prerequisites. Sources: a file, a Markdown section
+  (docs/x.md#heading), a code symbol (src/a.cs#MaxDepth) or a URL; list every
+  file whose change would make the brick wrong, as narrow as possible.
 - Write bricks in English, terse, telegraphic: facts, numbers, code names and
   the reason in a short clause; no filler ("Tick 100 ms. Slow tick > 80 ms ->
   log. Why: ..."). Use the words a reader would search for.
@@ -134,7 +136,7 @@ def add_brick(
     id: str | None = None,
     kind: str | None = None,
     tags: list[str] | None = None,
-    source: str | None = None,
+    source: str | list[str] | None = None,
     builds_on: list[str] | None = None,
     part_of: list[str] | None = None,
     status: str | None = None,
@@ -143,8 +145,11 @@ def add_brick(
 
     One idea per brick, body ideally under ~1000 characters, in terse English.
     kind: concept | api | decision | rule | howto | example | fact | doc
-    source: where this comes from, e.g. "src/auth.py:40" or a URL. Local files are
-            fingerprinted so later changes mark the brick as possibly stale.
+    source: where this comes from: one reference or a list. "src/auth.py" (whole file),
+            "docs/rules.md#heading" (one section), "src/sim.cs#MaxDepth" (lines naming a
+            symbol), or a URL. Local ones are fingerprinted, so a later change marks the
+            brick as possibly stale. Prefer a section or symbol over a big file, and list
+            every file whose change would make the brick wrong.
     builds_on: ids of prerequisite bricks. part_of: ids of bricks this is a component of.
     status: built (default) | planned (a milestone or design not built yet; hidden
             from search and get_context unless asked for).

@@ -46,10 +46,25 @@ a `WEAK MATCH` warning: the answer is probably not in the graph, so the AI shoul
 guess, or try other keywords once. On the test project it flags 9 of 15 questions the graph does not
 cover, and 1 of 45 that it does.
 
-**Staleness:** when a brick's `source` points to a local file (e.g. `src/auth.py:40`), the server
-stores the file's hash. If the file changes later, `get_context` marks the brick `SOURCE CHANGED`.
-Re-saving the brick with the same source (`add_brick(id=..., source=...)`) re-hashes the file and
-marks it verified. A brick replaced by another through a `supersedes` edge is marked `OUTDATED`.
+**Staleness:** a brick's `source` can be one reference or a list, and the server stores a
+fingerprint of each local one:
+
+| Source | Fingerprint |
+|---|---|
+| `src/auth.py`, `src/auth.py:40` | the whole file |
+| `docs/rules.md#combat` | one Markdown section: its heading up to the next heading of the same level. The anchor may be the start of the heading (`#v20-addendum` for "v2.0 Addendum (2026-11-18) — …") |
+| `src/sim.cs#MaxDepth` | the lines of a code file that name the symbol |
+| `https://…` | not tracked |
+
+If a fingerprint changes later, `get_context` marks the brick `SOURCE CHANGED`, and `check_stale` says
+which source changed (or that a file, section or symbol is gone). Narrow sources keep this useful: on
+a real project, whole-file hashes flagged 12 and 14 bricks after two rounds of work, mostly for
+unrelated additions to shared docs; section and symbol sources flagged 2 and 5, all real changes,
+including two rules that had moved to another file and that whole-file hashes missed. Re-saving the
+brick with the same source (`add_brick(id=..., source=...)`) re-fingerprints it and marks it
+verified. A brick replaced by another through a `supersedes` edge is marked `OUTDATED`. Databases
+from before anchors are migrated on open: a brick that was up to date gets section / symbol
+fingerprints, a stale one stays stale.
 
 **Planned bricks:** a milestone or design that is not built yet goes in a brick with
 `status="planned"`. It can link to the built bricks it will rest on, so when work on it starts,

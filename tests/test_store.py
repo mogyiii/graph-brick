@@ -301,3 +301,77 @@ def test_new_brick_names_similar_ones_incl_planned(s):
     assert r["similar"][0]["status"] == "planned" and "note" in r
     assert "similar" not in s.upsert_brick("Rate limiting", "Token bucket per player.")
     assert "similar" not in s.upsert_brick(id="oauth-plan", status="built")  # updates are not checked
+
+
+DOC = """# Rules
+intro
+## Farming
+Farms yield 5.
+### Irrigation
+Water within 3 tiles.
+## Combat
+Knockback 6 px.
+```
+## not a heading
+```
+"""
+CODE = """class Sim {
+    const int MaxDepth = 3;
+    int Depth(int x) => Math.Min(x, MaxDepth);
+    const int MaxDepthOld = 9;
+}
+"""
+
+
+def test_markdown_section_and_symbol_lines():
+    from graphbrick.store import anchor_slug, md_section, symbol_lines
+    assert anchor_slug("E.5: Look and sound") == "e5-look-and-sound"
+    assert md_section(DOC, "farming") == "## Farming\nFarms yield 5.\n### Irrigation\nWater within 3 tiles."
+    assert md_section(DOC, "combat").endswith("## not a heading\n```")
+    assert md_section(DOC, "nope") is None
+    assert md_section(DOC, "farm") is None  # a prefix is cut at a word
+    two = "## Combat v1.4 (2026) - AI\nx\n## Combat v1.5\ny"
+    assert md_section(two, "combat-v14") == "## Combat v1.4 (2026) - AI\nx"
+    assert md_section("## Combat\na\n## Combat\nb", "combat") == "## Combat\na"
+    assert symbol_lines(CODE, "MaxDepth") == "const int MaxDepth = 3;\nint Depth(int x) => Math.Min(x, MaxDepth);"
+    assert symbol_lines(CODE, "Nope") is None
+
+
+def test_anchored_sources_ignore_unrelated_changes(s, tmp_path):
+    (tmp_path / "rules.md").write_text(DOC, encoding="utf-8")
+    (tmp_path / "sim.cs").write_text(CODE, encoding="utf-8")
+    s.upsert_brick("Farm yield", "5 per farm.", id="farm", source="rules.md#farming")
+    s.upsert_brick("Depth", "Max depth 3.", id="depth", source=["sim.cs#MaxDepth", "rules.md#combat"])
+    s.upsert_brick("Whole", "x", id="whole", source="rules.md")
+    # An unrelated section and an unrelated line change: only the whole-file brick is stale.
+    (tmp_path / "rules.md").write_text(DOC + "## Dungeons\nNew.\n", encoding="utf-8")
+    (tmp_path / "sim.cs").write_text(CODE.replace("MaxDepthOld = 9", "MaxDepthOld = 8"), encoding="utf-8")
+    assert [x["id"] for x in s.check_stale()] == ["whole"]
+    # The symbol changes: only that source of the two-source brick is reported.
+    (tmp_path / "sim.cs").write_text(CODE.replace("MaxDepth = 3", "MaxDepth = 4"), encoding="utf-8")
+    stale = {x["id"]: x for x in s.check_stale()}
+    assert stale["depth"] == {"id": "depth", "source": "sim.cs#MaxDepth", "reason": "section changed"}
+    # The section heading is renamed: reported as not found.
+    (tmp_path / "rules.md").write_text(DOC.replace("## Farming", "## Agriculture"), encoding="utf-8")
+    assert {x["id"]: x["reason"] for x in s.check_stale()}["farm"] == "section / symbol not found"
+    assert s.get_brick("depth")["source"] == "sim.cs#MaxDepth; rules.md#combat"
+
+
+def test_whole_file_hashes_of_anchored_sources_are_migrated(tmp_path):
+    import hashlib
+    import sqlite3
+    (tmp_path / "rules.md").write_text(DOC, encoding="utf-8")
+    store = BrickStore(tmp_path / "m.db", root=tmp_path)
+    store.upsert_brick("Fresh", "x", id="fresh", source="rules.md#farming")
+    store.upsert_brick("Old", "x", id="old", source="rules.md#combat")
+    store.close()
+    whole = hashlib.sha256((tmp_path / "rules.md").read_bytes()).hexdigest()[:16]
+    c = sqlite3.connect(tmp_path / "m.db")  # as an older version stored them: whole-file hashes
+    c.execute("UPDATE bricks SET source_hash=? WHERE id='fresh'", (whole,))
+    c.execute("UPDATE bricks SET source_hash='0000000000000000' WHERE id='old'")  # was stale
+    c.execute("PRAGMA user_version = 0")
+    c.commit()
+    c.close()
+    store = BrickStore(tmp_path / "m.db", root=tmp_path)
+    assert [x["id"] for x in store.check_stale()] == ["old"]  # fresh migrated, old still stale
+    store.close()

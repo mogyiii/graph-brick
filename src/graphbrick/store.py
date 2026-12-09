@@ -237,6 +237,64 @@ CREATE VIRTUAL TABLE IF NOT EXISTS bricks_fts USING fts5(
 """
 
 
+# ---------------------------------------------------------------- sources
+# A brick's `source` holds one or more references, ';'-separated. Each is a URL (not tracked),
+# a file ('src/a.py', 'src/a.py:42': the whole file), a Markdown section ('docs/x.md#heading')
+# or a code symbol ('src/a.cs#MaxDepth': the lines that name it). source_hash keeps one
+# fingerprint per reference, in the same order.
+MARKDOWN = {".md", ".markdown"}
+UNTRACKED = "-"
+HASH_FORMAT = 1  # PRAGMA user_version once whole-file hashes of anchored sources are migrated
+
+
+def split_sources(source: str | None) -> list[str]:
+    return [s.strip() for s in (source or "").split(";") if s.strip()]
+
+
+def norm_source(source: str | list[str] | None) -> str | None:
+    if source is None or isinstance(source, str):
+        return source
+    return "; ".join(s.strip() for s in source if s and s.strip())
+
+
+def anchor_slug(text: str) -> str:
+    """GitHub-like heading anchor, accents folded: 'E.5: Look and sound' -> 'e5-look-and-sound'."""
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode().lower()
+    text = re.sub(r"[^a-z0-9 _-]", "", text).strip().replace(" ", "-")
+    return re.sub(r"-+", "-", text)
+
+
+def md_section(text: str, anchor: str) -> str | None:
+    """The Markdown section whose heading matches anchor: heading to the next heading of the
+    same or a higher level. The anchor may also be the start of the heading's slug, cut at a
+    word ('v20-addendum' for 'v2.0 Addendum (2026-11-18) — ...'). An exact match wins, else
+    the first heading that starts with it. None if no heading matches."""
+    want = anchor_slug(anchor)
+    lines = text.splitlines()
+    headings, fence = [], False  # (line index, level, slug)
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith(("```", "~~~")):
+            fence = not fence
+            continue
+        m = None if fence else re.match(r"^(#{1,6})\s+(.*?)\s*#*\s*$", line)
+        if m:
+            headings.append((i, len(m.group(1)), anchor_slug(m.group(2))))
+    chosen = (next((h for h in headings if h[2] == want), None)
+              or next((h for h in headings if h[2].startswith(want + "-")), None))
+    if chosen is None:
+        return None
+    start, level, _ = chosen
+    end = next((i for i, lv, _ in headings if i > start and lv <= level), len(lines))
+    return "\n".join(lines[start:end])
+
+
+def symbol_lines(text: str, symbol: str) -> str | None:
+    """The lines that name symbol (as a whole word), stripped. None if there are none."""
+    pat = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(symbol) + r"(?![A-Za-z0-9_])")
+    found = [line.strip() for line in text.splitlines() if pat.search(line)]
+    return "\n".join(found) if found else None
+
+
 class BrickError(ValueError):
     """User-facing error (bad id, bad edge, cycle...)."""
 
@@ -275,6 +333,8 @@ class BrickStore:
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(bricks)")}
         if "status" not in cols:  # database from before planned bricks
             self.conn.execute("ALTER TABLE bricks ADD COLUMN status TEXT NOT NULL DEFAULT 'built'")
+        if self.conn.execute("PRAGMA user_version").fetchone()[0] < HASH_FORMAT:
+            self._migrate_hashes()
         try:
             self.conn.executescript(_FTS_SCHEMA)
             self.fts = True
@@ -299,22 +359,68 @@ class BrickStore:
             raise BrickError(msg)
         return row
 
-    def _source_file(self, source: str | None) -> Path | None:
-        """Map a source reference like 'src/a.py:42' or 'docs/x.md#intro' to a local file."""
-        if not source or re.match(r"^[a-z][a-z0-9+.-]*://", source, re.I):
-            return None
-        path = re.sub(r"#.*$", "", source)
-        path = re.sub(r":\d+(-\d+)?$", "", path)
+    def _source_path(self, src: str) -> tuple[Path | None, str | None]:
+        """One source reference -> (local file, anchor). 'src/a.py:42' -> whole file;
+        'docs/x.md#intro' -> the 'intro' section; 'src/a.cs#MaxDepth' -> lines naming MaxDepth.
+        URLs -> (None, None): not tracked."""
+        if re.match(r"^[a-z][a-z0-9+.-]*://", src, re.I):
+            return None, None
+        path, _, anchor = src.partition("#")
+        path = re.sub(r":\d+(-\d+)?$", "", path.strip())
         p = Path(path)
         if not p.is_absolute():
             p = self.root / p
-        return p
+        return p, anchor.strip() or None
+
+    def _fingerprint(self, src: str) -> tuple[str | None, str]:
+        """(hash, problem) of one source. hash None = nothing to track;
+        problem: '' | 'missing' (no such file) | 'anchor' (section / symbol not in the file)."""
+        p, anchor = self._source_path(src)
+        if p is None:
+            return None, ""
+        if not p.is_file():
+            return None, "missing"
+        data = p.read_bytes()
+        if anchor:
+            text = data.decode("utf-8", "replace")
+            part = md_section(text, anchor) if p.suffix.lower() in MARKDOWN else symbol_lines(text, anchor)
+            if part is None:
+                return None, "anchor"
+            data = part.encode("utf-8")
+        return hashlib.sha256(data).hexdigest()[:16], ""
 
     def _hash_source(self, source: str | None) -> str | None:
-        p = self._source_file(source)
-        if p is None or not p.is_file():
+        """Fingerprints of a brick's sources, ';'-joined in source order ('-' = not tracked)."""
+        hashes = [self._fingerprint(s)[0] for s in split_sources(source)]
+        if not any(hashes):
             return None
-        return hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+        return ";".join(h or UNTRACKED for h in hashes)
+
+    def _legacy_hash(self, source: str | None) -> str | None:
+        """Fingerprint as stored before anchors and lists: the whole file of the one source."""
+        if not source or re.match(r"^[a-z][a-z0-9+.-]*://", source, re.I):
+            return None
+        path = re.sub(r":\d+(-\d+)?$", "", re.sub(r"#.*$", "", source))
+        p = Path(path) if Path(path).is_absolute() else self.root / path
+        return hashlib.sha256(p.read_bytes()).hexdigest()[:16] if p.is_file() else None
+
+    def _migrate_hashes(self) -> None:
+        """Move whole-file hashes of anchored sources to section / symbol hashes, but only
+        where the brick was up to date: a stale brick stays stale."""
+        done = False
+        with self.conn:
+            for r in self.conn.execute("SELECT id, source, source_hash FROM bricks"
+                                       " WHERE source_hash IS NOT NULL").fetchall():
+                legacy = self._legacy_hash(r["source"])
+                if legacy is None:
+                    continue
+                done = True
+                new = self._hash_source(r["source"])
+                if legacy == r["source_hash"] and new and new != legacy:
+                    self.conn.execute("UPDATE bricks SET source_hash=? WHERE id=?", (new, r["id"]))
+            has_rows = self.conn.execute("SELECT 1 FROM bricks WHERE source_hash IS NOT NULL").fetchone()
+            if done or not has_rows:  # files not found (wrong root?): try again next time
+                self.conn.execute(f"PRAGMA user_version = {HASH_FORMAT}")
 
     def _fts_sync(self, brick_id: str) -> None:
         if not self.fts:
@@ -336,12 +442,13 @@ class BrickStore:
         id: str | None = None,
         kind: str | None = None,
         tags: str | list[str] | None = None,
-        source: str | None = None,
+        source: str | list[str] | None = None,
         builds_on: list[str] | None = None,
         part_of: list[str] | None = None,
         status: str | None = None,
     ) -> dict:
         """Create a brick, or update the given fields of an existing one."""
+        source = norm_source(source)
         with self._lock, self.conn:
             if kind is not None and kind not in BRICK_KINDS:
                 raise BrickError(f"Unknown kind '{kind}'. Use one of: {', '.join(BRICK_KINDS)}")
@@ -827,19 +934,36 @@ class BrickStore:
         }
 
     # -------------------------------------------------------------- staleness
-    def _is_stale(self, row: sqlite3.Row) -> bool:
+    def _stale_reasons(self, row: sqlite3.Row) -> list[tuple[str, str]]:
+        """(source, reason) for each source of the brick that changed since it was written."""
         if not row["source_hash"]:
-            return False
-        return self._hash_source(row["source"]) != row["source_hash"]
+            return []
+        srcs, olds = split_sources(row["source"]), row["source_hash"].split(";")
+        if len(srcs) != len(olds):
+            return [(row["source"], "source list changed")]
+        out = []
+        for src, old in zip(srcs, olds):
+            if old == UNTRACKED:
+                continue
+            new, problem = self._fingerprint(src)
+            if problem == "missing":
+                out.append((src, "source file missing"))
+            elif problem == "anchor":
+                out.append((src, "section / symbol not found"))
+            elif new != old:
+                out.append((src, "section changed" if self._source_path(src)[1] else "source file changed"))
+        return out
+
+    def _is_stale(self, row: sqlite3.Row) -> bool:
+        return bool(self._stale_reasons(row))
 
     def check_stale(self) -> list[dict]:
         out = []
         for r in self.conn.execute("SELECT * FROM bricks WHERE source_hash IS NOT NULL ORDER BY id"):
-            p = self._source_file(r["source"])
-            if p is None or not p.is_file():
-                out.append({"id": r["id"], "source": r["source"], "reason": "source file missing"})
-            elif self._is_stale(r):
-                out.append({"id": r["id"], "source": r["source"], "reason": "source file changed"})
+            reasons = self._stale_reasons(r)
+            if reasons:
+                out.append({"id": r["id"], "source": "; ".join(s for s, _ in reasons),
+                            "reason": "; ".join(dict.fromkeys(x for _, x in reasons))})
         return out
 
     # --------------------------------------------------------------- overview
