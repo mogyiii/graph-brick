@@ -244,7 +244,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS bricks_fts USING fts5(
 # fingerprint per reference, in the same order.
 MARKDOWN = {".md", ".markdown"}
 UNTRACKED = "-"
-HASH_FORMAT = 1  # PRAGMA user_version once whole-file hashes of anchored sources are migrated
+# PRAGMA user_version: 1 = whole-file hashes of anchored sources migrated,
+# 2 = whole-file hashes ignore line endings (CRLF / LF)
+HASH_FORMAT = 2
 
 
 def split_sources(source: str | None) -> list[str]:
@@ -333,8 +335,11 @@ class BrickStore:
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(bricks)")}
         if "status" not in cols:  # database from before planned bricks
             self.conn.execute("ALTER TABLE bricks ADD COLUMN status TEXT NOT NULL DEFAULT 'built'")
-        if self.conn.execute("PRAGMA user_version").fetchone()[0] < HASH_FORMAT:
-            self._migrate_hashes()
+        version = self.conn.execute("PRAGMA user_version").fetchone()[0]
+        if version < 1:
+            self._migrate_hashes()  # its new hashes already ignore line endings
+        elif version < 2:
+            self._migrate_line_endings()
         try:
             self.conn.executescript(_FTS_SCHEMA)
             self.fts = True
@@ -372,9 +377,11 @@ class BrickStore:
             p = self.root / p
         return p, anchor.strip() or None
 
-    def _fingerprint(self, src: str) -> tuple[str | None, str]:
+    def _fingerprint(self, src: str, raw: bool = False) -> tuple[str | None, str]:
         """(hash, problem) of one source. hash None = nothing to track;
-        problem: '' | 'missing' (no such file) | 'anchor' (section / symbol not in the file)."""
+        problem: '' | 'missing' (no such file) | 'anchor' (section / symbol not in the file).
+        Line endings do not count: a git checkout that turns LF into CRLF changes nothing.
+        raw=True hashes a whole file byte for byte, as before HASH_FORMAT 2."""
         p, anchor = self._source_path(src)
         if p is None:
             return None, ""
@@ -387,6 +394,8 @@ class BrickStore:
             if part is None:
                 return None, "anchor"
             data = part.encode("utf-8")
+        elif not raw:
+            data = data.replace(b"\r\n", b"\n")
         return hashlib.sha256(data).hexdigest()[:16], ""
 
     def _hash_source(self, source: str | None) -> str | None:
@@ -420,6 +429,30 @@ class BrickStore:
                     self.conn.execute("UPDATE bricks SET source_hash=? WHERE id=?", (new, r["id"]))
             has_rows = self.conn.execute("SELECT 1 FROM bricks WHERE source_hash IS NOT NULL").fetchone()
             if done or not has_rows:  # files not found (wrong root?): try again next time
+                self.conn.execute(f"PRAGMA user_version = {HASH_FORMAT}")
+
+    def _migrate_line_endings(self) -> None:
+        """Re-hash whole-file sources so line endings do not count, one source at a time and
+        only where the stored hash still matched the file: a changed file stays changed."""
+        found = False
+        with self.conn:
+            rows = self.conn.execute("SELECT id, source, source_hash FROM bricks"
+                                     " WHERE source_hash IS NOT NULL").fetchall()
+            for r in rows:
+                sources, stored = split_sources(r["source"]), r["source_hash"].split(";")
+                if len(sources) != len(stored):
+                    continue
+                new = list(stored)
+                for i, src in enumerate(sources):
+                    old, _ = self._fingerprint(src, raw=True)
+                    if old is None:
+                        continue
+                    found = True
+                    if old == stored[i]:
+                        new[i] = self._fingerprint(src)[0] or old
+                if new != stored:
+                    self.conn.execute("UPDATE bricks SET source_hash=? WHERE id=?", (";".join(new), r["id"]))
+            if found or not rows:  # files not found (wrong root?): try again next time
                 self.conn.execute(f"PRAGMA user_version = {HASH_FORMAT}")
 
     def _fts_sync(self, brick_id: str) -> None:

@@ -375,3 +375,41 @@ def test_whole_file_hashes_of_anchored_sources_are_migrated(tmp_path):
     store = BrickStore(tmp_path / "m.db", root=tmp_path)
     assert [x["id"] for x in store.check_stale()] == ["old"]  # fresh migrated, old still stale
     store.close()
+
+
+def test_line_endings_do_not_make_a_brick_stale(tmp_path, s):
+    f = tmp_path / "a.cs"
+    f.write_bytes(b"class A {\n  int x = 1;\n}\n")
+    s.upsert_brick("A", "x", id="a", source="a.cs")
+    s.upsert_brick("X", "x", id="ax", source="a.cs#x")
+    f.write_bytes(b"class A {\r\n  int x = 1;\r\n}\r\n")  # git checkout with autocrlf
+    assert s.check_stale() == []
+    f.write_bytes(b"class A {\r\n  int x = 2;\r\n}\r\n")
+    assert [x["id"] for x in s.check_stale()] == ["a", "ax"]
+
+
+def test_raw_whole_file_hashes_are_migrated_per_source(tmp_path):
+    import hashlib
+    import sqlite3
+    raw = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+    (tmp_path / "crlf.txt").write_bytes(b"one\r\ntwo\r\n")
+    (tmp_path / "changed.txt").write_bytes(b"new\r\n")
+    (tmp_path / "rules.md").write_text(DOC, encoding="utf-8")
+    store = BrickStore(tmp_path / "m.db", root=tmp_path)
+    store.upsert_brick("Fresh", "x", id="fresh", source=["crlf.txt", "rules.md#farming"])
+    store.upsert_brick("Half", "x", id="half", source=["crlf.txt", "changed.txt"])
+    store.close()
+    c = sqlite3.connect(tmp_path / "m.db")  # as HASH_FORMAT 1 stored them: raw bytes
+    fresh_anchor = c.execute("SELECT source_hash FROM bricks WHERE id='fresh'").fetchone()[0].split(";")[1]
+    c.execute("UPDATE bricks SET source_hash=? WHERE id='fresh'",
+              (raw(tmp_path / "crlf.txt") + ";" + fresh_anchor,))
+    c.execute("UPDATE bricks SET source_hash=? WHERE id='half'",
+              (raw(tmp_path / "crlf.txt") + ";0000000000000000",))  # changed.txt changed since
+    c.execute("PRAGMA user_version = 1")
+    c.commit()
+    c.close()
+    store = BrickStore(tmp_path / "m.db", root=tmp_path)
+    stale = store.check_stale()
+    assert [(x["id"], x["source"]) for x in stale] == [("half", "changed.txt")]
+    assert store.conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    store.close()

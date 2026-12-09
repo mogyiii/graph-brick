@@ -58,14 +58,15 @@ fingerprint of each local one:
 | `https://…` | not tracked |
 
 If a fingerprint changes later, `get_context` marks the brick `SOURCE CHANGED`, and `check_stale` says
-which source changed (or that a file, section or symbol is gone). Narrow sources keep this useful: on
+which source changed (or that a file, section or symbol is gone). Line endings do not count, so a git
+checkout that turns LF into CRLF does not flag anything. Narrow sources keep this useful: on
 a real project, whole-file hashes flagged 12 and 14 bricks after two rounds of work, mostly for
 unrelated additions to shared docs; section and symbol sources flagged 2 and 5, all real changes,
 including two rules that had moved to another file and that whole-file hashes missed. Re-saving the
 brick with the same source (`add_brick(id=..., source=...)`) re-fingerprints it and marks it
-verified. A brick replaced by another through a `supersedes` edge is marked `OUTDATED`. Databases
-from before anchors are migrated on open: a brick that was up to date gets section / symbol
-fingerprints, a stale one stays stale.
+verified. A brick replaced by another through a `supersedes` edge is marked `OUTDATED`. Older databases
+are migrated on open (section / symbol fingerprints, then line-ending-free ones): a source that was
+up to date gets the new fingerprint, a changed one stays changed.
 
 **Planned bricks:** a milestone or design that is not built yet goes in a brick with
 `status="planned"`. It can link to the built bricks it will rest on, so when work on it starts,
