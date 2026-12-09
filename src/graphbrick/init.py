@@ -1,0 +1,172 @@
+"""`graphbrick init`: connect a project to graphbrick in one step.
+
+  graphbrick init [PROJECT] [--mcp local|project|none] [--db PATH]
+
+It sets up, in PROJECT (default: the current folder):
+  1. the database:  .graphbrick/graphbrick.db (empty, with the schema);
+  2. the MCP server: `claude mcp add -s local` (default), or the project's .mcp.json;
+  3. CLAUDE.md:      the "graphbrick first" block that makes Claude use the graph;
+  4. .claude/settings.json: the SessionStart hook that lists outdated bricks.
+
+Every step is skipped if it is already done, so running it again is safe.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Callable
+
+from .store import BrickStore
+
+SERVER_NAME = "graphbrick"
+CLAUDE_MD_MARKER = "graphbrick first"
+CLAUDE_MD_BLOCK = """## Project knowledge: graphbrick first
+
+This project has a graphbrick knowledge graph (MCP tools `mcp__graphbrick__*`). Before reading docs or code to answer a question about the project, call `get_context` with English keywords; read files only for what the graph does not cover, or to verify. If the reply starts with WEAK MATCH, the graph probably lacks the answer: check the code or say it is not documented. When you learn something durable, save it with `add_brick` in terse English.
+"""
+
+Runner = Callable[[list[str], Path], "subprocess.CompletedProcess[str]"]
+
+
+def _run(cmd: list[str], cwd: Path) -> "subprocess.CompletedProcess[str]":
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+
+
+def launcher(program: str) -> list[str]:
+    """The command that starts one of graphbrick's programs from any folder."""
+    repo = Path(__file__).resolve().parents[2]
+    if (repo / "pyproject.toml").is_file():  # running from a checkout
+        return ["uv", "--directory", repo.as_posix(), "run", program]
+    found = shutil.which(program)
+    return [Path(found).as_posix() if found else program]
+
+
+def _quote(arg: str) -> str:
+    return f'"{arg}"' if any(c in arg for c in ' "&|<>^') else arg
+
+
+def _posix(p: Path) -> str:
+    return p.resolve().as_posix()
+
+
+def init_db(db: Path) -> str:
+    if db.is_file():
+        return f"database: already there ({db})"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    BrickStore(db, root=db.parent).close()
+    return f"database: created {db}"
+
+
+def init_mcp(project: Path, db: Path, mode: str, run: Runner = _run) -> str:
+    env = {"GRAPHBRICK_DB": _posix(db), "GRAPHBRICK_ROOT": _posix(project)}
+    cmd = launcher("graphbrick")
+    if mode == "none":
+        return "MCP server: skipped (--mcp none)"
+    if mode == "project":
+        path = project / ".mcp.json"
+        data = _read_json(path)
+        if data is None:
+            return f"MCP server: NOT set, {path} is not valid JSON; fix it and run init again"
+        servers = data.setdefault("mcpServers", {})
+        if SERVER_NAME in servers:
+            return f"MCP server: already in {path}"
+        servers[SERVER_NAME] = {"type": "stdio", "command": cmd[0], "args": cmd[1:], "env": env}
+        _write_json(path, data)
+        return f"MCP server: added to {path}"
+    # local: the user's own config for this folder, via the Claude Code CLI
+    claude = shutil.which("claude")
+    add = ["claude", "mcp", "add", "-s", "local", SERVER_NAME]
+    for k, v in env.items():
+        add += ["-e", f"{k}={v}"]
+    add += ["--", *cmd]
+    manual = " ".join(_quote(a) for a in add)
+    if not claude:
+        return f"MCP server: NOT set, the claude CLI was not found. Run this in {project}:\n  {manual}"
+    if run([claude, "mcp", "get", SERVER_NAME], project).returncode == 0:
+        return "MCP server: already registered for this folder (claude mcp get graphbrick)"
+    res = run([claude, *add[1:]], project)
+    if res.returncode != 0:
+        msg = (res.stderr or res.stdout or "").strip()
+        return f"MCP server: NOT set ({msg}). Run this in {project}:\n  {manual}"
+    return "MCP server: registered with claude mcp add -s local"
+
+
+def init_claude_md(project: Path) -> str:
+    path = project / "CLAUDE.md"
+    if not path.is_file():
+        path.write_text("# CLAUDE.md\n\n" + CLAUDE_MD_BLOCK, encoding="utf-8")
+        return f"CLAUDE.md: created with the graphbrick block"
+    raw = path.read_bytes().decode("utf-8")
+    if CLAUDE_MD_MARKER in raw.lower():
+        return "CLAUDE.md: graphbrick block already there"
+    nl = "\r\n" if "\r\n" in raw else "\n"
+    block = CLAUDE_MD_BLOCK.replace("\n", nl)
+    sep = "" if raw.endswith(nl + nl) else (nl if raw.endswith(nl) else nl + nl)
+    path.write_bytes((raw + sep + block).encode("utf-8"))
+    return "CLAUDE.md: graphbrick block appended"
+
+
+def init_hook(project: Path, db: Path) -> str:
+    path = project / ".claude" / "settings.json"
+    data = _read_json(path)
+    if data is None:
+        return f"SessionStart hook: NOT set, {path} is not valid JSON; fix it and run init again"
+    command = " ".join(_quote(a) for a in [*launcher("graphbrick-stale"),
+                                            "--db", _posix(db), "--root", _posix(project)])
+    groups = data.setdefault("hooks", {}).setdefault("SessionStart", [])
+    for g in groups:
+        for h in g.get("hooks", []):
+            if "graphbrick-stale" in str(h.get("command", "")):
+                return f"SessionStart hook: already in {path}"
+    groups.append({"hooks": [{"type": "command", "command": command, "timeout": 30}]})
+    _write_json(path, data)
+    return f"SessionStart hook: added to {path}"
+
+
+def _read_json(path: Path) -> dict | None:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8") or "{}")
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def init_project(project: Path, db: Path | None = None, mcp: str = "local",
+                 run: Runner = _run) -> list[str]:
+    project = project.resolve()
+    if not project.is_dir():
+        raise SystemExit(f"graphbrick init: no such folder: {project}")
+    db = (project / (db or Path(".graphbrick/graphbrick.db"))).resolve()
+    return [init_db(db), init_mcp(project, db, mcp, run), init_claude_md(project),
+            init_hook(project, db)]
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="graphbrick init", description=__doc__.split("\n\n")[0])
+    ap.add_argument("project", nargs="?", default=".", help="project folder (default: current)")
+    ap.add_argument("--db", type=Path, help="database path, relative to the project "
+                                             "(default: .graphbrick/graphbrick.db)")
+    ap.add_argument("--mcp", choices=["local", "project", "none"], default="local",
+                    help="where to register the MCP server: local = `claude mcp add -s local` "
+                         "(only you, this folder; default), project = .mcp.json (shared), none")
+    a = ap.parse_args(argv)
+    for line in init_project(Path(a.project), a.db, a.mcp):
+        print(line)
+    print("Done. Restart Claude Code in the project so it loads the server and the hook. "
+          "If the database should stay out of git, add .graphbrick/ to .gitignore.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

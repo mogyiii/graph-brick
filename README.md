@@ -92,6 +92,26 @@ uv run pytest
 
 ## Connect to Claude Code
 
+One command sets up a project (adjust the graphbrick path):
+
+```powershell
+uv --directory D:/Projects/graphbrick run graphbrick init D:/Projects/my-project
+```
+
+It does the four steps below, and skips each one that is already done, so it is safe to run again:
+
+| Step | What it does |
+|---|---|
+| Database | creates an empty `.graphbrick/graphbrick.db` in the project |
+| MCP server | `claude mcp add -s local graphbrick ...` with absolute paths (only you, only this folder). `--mcp project` writes the project's `.mcp.json` instead (shared with everyone who clones it); `--mcp none` skips this step |
+| `CLAUDE.md` | appends the "graphbrick first" block (creates the file if there is none) |
+| SessionStart hook | adds `graphbrick-stale` to `.claude/settings.json`, keeping the settings already there |
+
+Restart Claude Code in the project afterwards. `--db` picks another database path. If the database
+should stay out of git, add `.graphbrick/` to `.gitignore`.
+
+### By hand
+
 One database per project (run this in the project folder; adjust the graphbrick path):
 
 ```powershell
@@ -101,13 +121,13 @@ claude mcp add graphbrick -e GRAPHBRICK_DB=.graphbrick/graphbrick.db -- uv --dir
 A relative `GRAPHBRICK_DB` is resolved from the folder the server starts in. `source` paths are
 resolved from the database's folder; override that with `GRAPHBRICK_ROOT`.
 
-Claude does not reach for MCP tools on its own when it can read files instead. Add a line like this
-to the project's `CLAUDE.md`:
+Claude does not reach for MCP tools on its own when it can read files instead. Add this block
+to the project's `CLAUDE.md` (`graphbrick init` adds the same one):
 
 ```markdown
 ## Project knowledge: graphbrick first
-Before reading files to answer a question about this project, call graphbrick `get_context`
-with 4–10 English keywords. Fall back to the files only if the graph has no answer.
+
+This project has a graphbrick knowledge graph (MCP tools `mcp__graphbrick__*`). Before reading docs or code to answer a question about the project, call `get_context` with English keywords; read files only for what the graph does not cover, or to verify. If the reply starts with WEAK MATCH, the graph probably lacks the answer: check the code or say it is not documented. When you learn something durable, save it with `add_brick` in terse English.
 ```
 
 Without such a line Claude never used the graph in our end-to-end test (`evals/agent.py`). With this
@@ -216,13 +236,13 @@ run, before the `CLAUDE.md` block, showed the same savings with the hint and no 
 - `src/graphbrick/store.py`: the graph logic (SQLite, recursive CTEs, FTS5). Usable without MCP.
 - `src/graphbrick/server.py`: thin MCP layer (`mcp` SDK 2.x, MCPServer) and the usage instructions for the AI.
 - `src/graphbrick/hooks.py`: the `graphbrick-stale` SessionStart hook.
+- `src/graphbrick/init.py`: `graphbrick init`, which connects a project.
 - `evals/`: retrieval and end-to-end evals.
 - `tests/`: pytest tests.
 
 ## Ideas
 
 - Learn from the usage log: queries with no or weak hits point to missing bricks.
-- `graphbrick init`: set up the MCP server, the hook and the `CLAUDE.md` line in one step.
 - Importer: brick drafts from code or Markdown docs, with human approval.
 - Vector search to find the entry point (hybrid search), for questions that are near misses lexically.
 
