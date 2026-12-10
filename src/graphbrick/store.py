@@ -13,12 +13,15 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import sqlite3
 import threading
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
+
+from .files import BrickFileError, parse as parse_brick_file, render as render_brick_file
 
 # src --type--> dst
 EDGE_TYPES: dict[str, str] = {
@@ -47,6 +50,7 @@ MIN_TERM_WEIGHT = 0.05   # floor for the IDF weight of a very common query word
 SEED_RATIO = 0.75        # free-text targets: hits scoring at least this share of the best
 SIMILAR_MIN = 1.0        # a new brick's title matches an existing brick this well -> name it as a possible duplicate
 SIMILAR_MAX = 3
+DUPLICATE_OVERLAP = 0.8  # graphbrick check: this share of the shorter title's words in the other title -> one idea twice?
 WEAK_MATCH = 0.35        # best hit covers less of the query weight than this -> warn: maybe not in the graph
 TRUNCATED = " …[truncated; get_brick for the rest]"
 
@@ -227,6 +231,10 @@ CREATE TABLE IF NOT EXISTS usage_log(
     brick_ids    TEXT NOT NULL DEFAULT '',
     empty        INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS brick_files(
+    id   TEXT PRIMARY KEY,
+    hash TEXT NOT NULL
+);
 """
 
 _FTS_SCHEMA = """
@@ -321,9 +329,17 @@ def _norm_tags(tags: str | list[str] | None) -> str:
 
 
 class BrickStore:
-    def __init__(self, db_path: str | Path = ":memory:", root: str | Path | None = None):
+    def __init__(self, db_path: str | Path = ":memory:", root: str | Path | None = None,
+                 bricks_dir: str | Path | None = None):
         self.db_path = str(db_path)
         self.root = Path(root) if root else Path.cwd()
+        # Brick files (one per brick, the form the graph takes in git). Used once the folder
+        # exists; the database is then a local index that sync() keeps up with the files.
+        if bricks_dir is None and self.db_path != ":memory:":
+            bricks_dir = Path(self.db_path).parent / "bricks"
+        self.bricks_dir = Path(bricks_dir) if bricks_dir else None
+        self._signature: list | None = None  # folder listing at the last sync
+        self.sync_problems: list[str] = []
         self._lock = threading.RLock()
         self.match_strength: float | None = None  # see resolve()
         self.last_ids: list[str] | None = None  # bricks the last read call returned, for the usage log
@@ -347,6 +363,7 @@ class BrickStore:
         except sqlite3.OperationalError:  # SQLite built without FTS5
             self.fts = False
         self.conn.commit()
+        self.sync()
 
     # ------------------------------------------------------------------ utils
     def close(self) -> None:
@@ -467,6 +484,153 @@ class BrickStore:
                 (row["id"], row["title"], row["body"], row["tags"].replace(",", " ")),
             )
 
+    # ------------------------------------------------------------ brick files
+    def files_on(self) -> bool:
+        return self.bricks_dir is not None and self.bricks_dir.is_dir()
+
+    @staticmethod
+    def _text_hash(data: bytes) -> str:
+        return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()[:16]
+
+    def _write_file(self, brick_id: str) -> None:
+        """Write one brick's file from the database (or remove it if the brick is gone)."""
+        if not self.files_on():
+            return
+        self._signature = None  # the folder changed under the last listing
+        path = self.bricks_dir / f"{brick_id}.md"
+        row = self.conn.execute("SELECT * FROM bricks WHERE id=?", (brick_id,)).fetchone()
+        if row is None:
+            path.unlink(missing_ok=True)
+            self.conn.execute("DELETE FROM brick_files WHERE id=?", (brick_id,))
+            return
+        edges = [(r["type"], r["dst"], r["note"]) for r in self.conn.execute(
+            "SELECT type, dst, note FROM edges WHERE src=?", (brick_id,))]
+        data = render_brick_file(dict(row), edges).encode("utf-8")
+        if not path.is_file() or self._text_hash(path.read_bytes()) != self._text_hash(data):
+            path.write_bytes(data)
+        self.conn.execute("INSERT INTO brick_files(id, hash) VALUES (?,?)"
+                          " ON CONFLICT(id) DO UPDATE SET hash=excluded.hash", (brick_id, self._text_hash(data)))
+
+    def _write_files(self, ids) -> None:
+        with self.conn:
+            for brick_id in dict.fromkeys(ids):
+                self._write_file(brick_id)
+
+    def sync(self) -> bool:
+        """Bring the database up to date with the brick files (after a git pull, merge,
+        checkout...). Cheap when nothing changed: one folder listing. True if it reloaded."""
+        if not self.files_on():
+            return False
+        with self._lock:
+            listing = sorted((e.name, e.stat().st_mtime_ns, e.stat().st_size)
+                             for e in os.scandir(self.bricks_dir) if e.name.endswith(".md") and e.is_file())
+            if listing == self._signature:
+                return False
+            known = dict(self.conn.execute("SELECT id, hash FROM brick_files").fetchall())
+            in_db = {r[0] for r in self.conn.execute("SELECT id FROM bricks")}
+            on_disk = {name[:-3] for name, _, _ in listing}
+            unwritten = in_db - set(known) - on_disk
+            if unwritten:  # bricks from before files were used: write them out first
+                self._write_files(sorted(unwritten))
+                self._signature = None
+                return self.sync() or True
+            texts = {}
+            for name, _, _ in listing:
+                texts[name[:-3]] = (self.bricks_dir / name).read_bytes()
+            hashes = {i: self._text_hash(b) for i, b in texts.items()}
+            if hashes == known:
+                self._signature = listing
+                return False
+            self._reload(texts, hashes, known)
+            self._signature = listing
+            return True
+
+    def _reload(self, texts: dict[str, bytes], hashes: dict[str, str], known: dict[str, str]) -> None:
+        problems, parsed = [], {}
+        for brick_id, data in sorted(texts.items()):
+            try:
+                parsed[brick_id] = parse_brick_file(data.decode("utf-8", "replace"), tuple(EDGE_TYPES))
+            except BrickFileError as e:
+                problems.append(f"{brick_id}.md: {e} (the brick keeps its last good version)")
+        now = _now()
+        with self.conn:
+            for brick_id in set(known) - set(texts):  # file deleted (by a pull, or by hand)
+                self.conn.execute("DELETE FROM bricks WHERE id=?", (brick_id,))
+                self.conn.execute("DELETE FROM brick_files WHERE id=?", (brick_id,))
+                if self.fts:
+                    self.conn.execute("DELETE FROM bricks_fts WHERE id=?", (brick_id,))
+            for brick_id, (b, _) in parsed.items():
+                if known.get(brick_id) == hashes[brick_id]:
+                    continue
+                if b["kind"] not in BRICK_KINDS:
+                    problems.append(f"{brick_id}.md: unknown kind '{b['kind']}'")
+                if b["status"] not in STATUSES:
+                    problems.append(f"{brick_id}.md: unknown status '{b['status']}'")
+                self.conn.execute(
+                    "INSERT INTO bricks(id,title,kind,status,body,tags,source,source_hash,created_at,updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,"
+                    " kind=excluded.kind, status=excluded.status, body=excluded.body, tags=excluded.tags,"
+                    " source=excluded.source, source_hash=excluded.source_hash, version=version+1,"
+                    " updated_at=excluded.updated_at",
+                    (brick_id, b["title"], b["kind"], b["status"], b["body"], b["tags"], b["source"],
+                     b["source_hash"], now, now))
+                self._fts_sync(brick_id)
+                self.conn.execute("INSERT INTO brick_files(id, hash) VALUES (?,?)"
+                                  " ON CONFLICT(id) DO UPDATE SET hash=excluded.hash", (brick_id, hashes[brick_id]))
+            # Edges live in the files of their source bricks: rebuild them all, so an edge to a
+            # brick that only arrives later (another pull) appears then.
+            failed = set(texts) - set(parsed)
+            self.conn.execute(f"DELETE FROM edges WHERE src NOT IN ({','.join('?' * len(failed))})",
+                              tuple(failed))
+            ids = {r[0] for r in self.conn.execute("SELECT id FROM bricks")}
+            for src, (_, edges) in parsed.items():
+                for type_, dst, note in edges:
+                    if dst == src:
+                        problems.append(f"{src}.md: links to itself ({type_})")
+                    elif dst not in ids:
+                        problems.append(f"{src}.md: {type_} -> '{dst}', no such brick")
+                    else:
+                        self.conn.execute("INSERT OR REPLACE INTO edges(src,dst,type,note) VALUES (?,?,?,?)",
+                                          (src, dst, type_, note))
+        self.sync_problems = problems
+
+    def check(self) -> dict:
+        """Problems a merge can leave behind: unreadable files, links to missing bricks,
+        cycles in the wall, likely duplicates, and bricks whose sources changed."""
+        self._signature = None
+        self.sync()
+        errors = list(self.sync_problems)
+        graph: dict[str, list[str]] = {}
+        for r in self.conn.execute(f"SELECT src, dst FROM edges WHERE type IN ({','.join('?' * len(STRUCTURAL))})"
+                                   " ORDER BY src, dst", STRUCTURAL):
+            graph.setdefault(r[0], []).append(r[1])
+        state: dict[str, int] = {}
+        cycles = []
+
+        def visit(node: str, path: list[str]) -> None:
+            state[node] = 1
+            for nxt in graph.get(node, []):
+                if state.get(nxt) == 1:
+                    cycles.append(path[path.index(nxt):] + [nxt] if nxt in path else [node, nxt])
+                elif nxt not in state:
+                    visit(nxt, path + [nxt])
+            state[node] = 2
+
+        for node in sorted(graph):
+            if node not in state:
+                visit(node, [node])
+        errors += [f"cycle in builds_on / part_of: {' -> '.join(c)}" for c in cycles]
+        # Likely duplicates (two branches wrote up the same idea): nearly the same title words,
+        # and no edge says the writer knew about both (supersedes, related...).
+        words = {r["id"]: {stem(w) for w in query_terms(r["title"])}
+                 for r in self.conn.execute("SELECT id, title FROM bricks")}
+        linked = {tuple(sorted(e)) for e in self.conn.execute("SELECT src, dst FROM edges")}
+        ids = sorted(words)
+        duplicates = [f"{a} ~ {b}" for i, a in enumerate(ids) for b in ids[i + 1:]
+                      if min(len(words[a]), len(words[b])) >= 2 and (a, b) not in linked
+                      and len(words[a] & words[b]) / min(len(words[a]), len(words[b])) >= DUPLICATE_OVERLAP]
+        return {"errors": errors, "possible_duplicates": duplicates, "stale": self.check_stale()}
+
     # ----------------------------------------------------------------- bricks
     def upsert_brick(
         self,
@@ -483,6 +647,7 @@ class BrickStore:
     ) -> dict:
         """Create a brick, or update the given fields of an existing one."""
         source = norm_source(source)
+        self.sync()
         with self._lock, self.conn:
             if kind is not None and kind not in BRICK_KINDS:
                 raise BrickError(f"Unknown kind '{kind}'. Use one of: {', '.join(BRICK_KINDS)}")
@@ -525,6 +690,7 @@ class BrickStore:
                 self._link(brick_id, dst, "builds_on", "")
             for dst in part_of or []:
                 self._link(brick_id, dst, "part_of", "")
+            self._write_file(brick_id)
             row = self.conn.execute("SELECT id, version FROM bricks WHERE id=?", (brick_id,)).fetchone()
             out = {"id": row["id"], "version": row["version"], "created": created}
             if created:
@@ -579,13 +745,17 @@ class BrickStore:
         return out
 
     def delete_brick(self, brick_id: str) -> dict:
+        self.sync()
         with self._lock, self.conn:
             self._require(brick_id)
             dependents = [r[0] for r in self.conn.execute(
                 "SELECT src FROM edges WHERE dst=? AND type IN (?,?)", (brick_id, *STRUCTURAL))]
+            linking = [r[0] for r in self.conn.execute("SELECT DISTINCT src FROM edges WHERE dst=?", (brick_id,))]
             self.conn.execute("DELETE FROM bricks WHERE id=?", (brick_id,))
             if self.fts:
                 self.conn.execute("DELETE FROM bricks_fts WHERE id=?", (brick_id,))
+            for src in [brick_id, *linking]:  # their files listed an edge to it
+                self._write_file(src)
             return {"deleted": brick_id, "orphaned_dependents": dependents}
 
     def list_bricks(self, kind: str | None = None, tag: str | None = None, limit: int = 50,
@@ -635,16 +805,21 @@ class BrickStore:
         )
 
     def link(self, src: str, dst: str, type: str = "builds_on", note: str = "") -> dict:
+        self.sync()
         with self._lock, self.conn:
             self._link(src, dst, type, note)
+            self._write_file(src)
             return {"linked": f"{src} -{type}-> {dst}"}
 
     def unlink(self, src: str, dst: str, type: str | None = None) -> dict:
+        self.sync()
         with self._lock, self.conn:
             if type:
                 cur = self.conn.execute("DELETE FROM edges WHERE src=? AND dst=? AND type=?", (src, dst, type))
             else:
                 cur = self.conn.execute("DELETE FROM edges WHERE src=? AND dst=?", (src, dst))
+            if cur.rowcount:
+                self._write_file(src)
             return {"removed": cur.rowcount}
 
     # ----------------------------------------------------------------- search

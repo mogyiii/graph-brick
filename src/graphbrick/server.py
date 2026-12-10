@@ -69,6 +69,10 @@ def store() -> BrickStore:
         db.parent.mkdir(parents=True, exist_ok=True)
         root = os.environ.get("GRAPHBRICK_ROOT") or db.parent
         _store = BrickStore(db, root=root)
+    try:
+        _store.sync()  # pick up brick files changed by a git pull since the last call
+    except OSError:
+        pass
     return _store
 
 
@@ -220,6 +224,9 @@ def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "init":
         from .init import main as init_main
         sys.exit(init_main(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] in ("check", "export"):
+        from .commands import main as command_main
+        sys.exit(command_main(sys.argv[1:]))
     mcp.run()
 
 

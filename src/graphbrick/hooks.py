@@ -36,22 +36,35 @@ def stale_message(stale: list[dict]) -> str:
     )
 
 
+def errors_message(errors: list[str]) -> str:
+    return (
+        "graphbrick: the brick files (.graphbrick/bricks/, kept in git) have problems, probably "
+        "from a merge:\n" + "\n".join(f"- {e}" for e in errors[:MAX_LISTED])
+        + "\nFix them when there is a quiet moment: resolve conflict markers in the file, "
+          "re-point or remove links to missing bricks (unlink / add_brick), break cycles. "
+          "Do not mention this to the user unless it matters for the task."
+    )
+
+
 def session_start(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="List stale graphbrick bricks as SessionStart context.")
     ap.add_argument("--db", default=os.environ.get("GRAPHBRICK_DB"))
     ap.add_argument("--root", default=os.environ.get("GRAPHBRICK_ROOT"))
     a = ap.parse_args(argv)
     try:
-        if not a.db or not Path(a.db).is_file():
+        # a fresh clone has the brick files but no database yet: the store builds it from them
+        if not a.db or not (Path(a.db).is_file() or (Path(a.db).parent / "bricks").is_dir()):
             return 0
         store = BrickStore(a.db, root=a.root or Path(a.db).parent)
         try:
+            errors = store.check()["errors"] if store.files_on() else []
             stale = store.check_stale()
         finally:
             store.close()
-        if stale:
+        parts = ([errors_message(errors)] if errors else []) + ([stale_message(stale)] if stale else [])
+        if parts:
             out = {"hookSpecificOutput": {"hookEventName": "SessionStart",
-                                          "additionalContext": stale_message(stale)}}
+                                          "additionalContext": "\n\n".join(parts)}}
             sys.stdout.write(json.dumps(out, ensure_ascii=False))
     except Exception:  # a broken graph must never break the session
         return 0

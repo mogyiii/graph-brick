@@ -14,7 +14,9 @@ def test_init_sets_up_everything_once(tmp_path):
                                     "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo hi"}]}]}}))
 
     out = gi.init_project(tmp_path, mcp="project")
-    assert any("created" in line for line in out)
+    assert out[0].startswith("graph: ")
+    assert (tmp_path / ".graphbrick" / "bricks").is_dir()
+    assert "*.db" in (tmp_path / ".graphbrick" / ".gitignore").read_text()
 
     db = tmp_path / ".graphbrick" / "graphbrick.db"
     store = BrickStore(db)

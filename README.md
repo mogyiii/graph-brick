@@ -104,13 +104,13 @@ It does the four steps below, and skips each one that is already done, so it is 
 
 | Step | What it does |
 |---|---|
-| Database | creates an empty `.graphbrick/graphbrick.db` in the project |
+| Graph | creates `.graphbrick/bricks/` (the graph, one file per brick, for git) and the local index `.graphbrick/graphbrick.db`, kept out of git by `.graphbrick/.gitignore`. See [Share the graph through git](#share-the-graph-through-git) |
 | MCP server | `claude mcp add -s local graphbrick ...` with absolute paths (only you, only this folder). `--mcp project` writes the project's `.mcp.json` instead (shared with everyone who clones it); `--mcp none` skips this step |
 | `CLAUDE.md` | appends the "graphbrick first" block (creates the file if there is none) |
 | SessionStart hook | adds `graphbrick-stale` to `.claude/settings.json`, keeping the settings already there |
 
-Restart Claude Code in the project afterwards. `--db` picks another database path. If the database
-should stay out of git, add `.graphbrick/` to `.gitignore`.
+Restart Claude Code in the project afterwards, and commit `.graphbrick/bricks/`. `--db` picks
+another database path.
 
 ### By hand
 
@@ -164,6 +164,48 @@ In the project's `.claude/settings.json`:
 ```
 
 `GRAPHBRICK_DB` and `GRAPHBRICK_ROOT` can be used instead of `--db` and `--root`.
+
+## Share the graph through git
+
+When several people (or branches) work on a project, the graph lives in git as plain files,
+one per brick, in `.graphbrick/bricks/<id>.md`:
+
+```markdown
+---
+title: Authentication: JWT, refresh tokens, sessions
+kind: concept
+status: built
+tags: auth, security
+source:
+- src/auth/jwt.py  [984deed3d3685dac]
+- docs/security.md#authentication  [b2584928dad84860]
+builds_on:
+- user-model
+---
+Access token 15 min, refresh token in an httpOnly cookie ...
+```
+
+- **The files are the graph; the database is a local index.** Every write goes to both. When
+  files change under it (a pull, a merge, a branch switch), the server notices on its next call
+  and reloads them: one folder listing when nothing changed, no LLM work, no rebuild by hand. A
+  fresh clone builds its index from the files on first use.
+- **Merges are plain git merges.** A brick keeps its outgoing edges (`builds_on`, `part_of`, ...)
+  in its own file, items are sorted, one per line, and there are no timestamps or counters. So
+  two people adding or linking different bricks never touch the same file; editing the same brick
+  is an ordinary text conflict.
+- **Staleness travels with the brick.** Each source carries its fingerprint, and the sources are
+  in the same commit, so everyone on that commit sees the same outdated bricks.
+- **Knowledge changes are reviewed with the code.** A brick updated in the same change shows up
+  in the pull request diff.
+
+`graphbrick check` lists what a merge can leave behind: files that cannot be read (conflict
+markers), links to bricks that do not exist, cycles in `builds_on` / `part_of`, likely duplicates
+(nearly the same title, no edge between them) and outdated sources. It exits with 1 on errors, for
+CI. The SessionStart hook reports the same errors to Claude. A file that cannot be read keeps its
+last good version in the index until it is fixed.
+
+An existing database moves to files with `graphbrick export --root <project>` (also automatic
+once `.graphbrick/bricks/` exists). The usage log stays local.
 
 ## Connect to Claude Desktop (or another MCP client)
 
@@ -239,6 +281,8 @@ run, before the `CLAUDE.md` block, showed the same savings with the hint and no 
 - `src/graphbrick/server.py`: thin MCP layer (`mcp` SDK 2.x, MCPServer) and the usage instructions for the AI.
 - `src/graphbrick/hooks.py`: the `graphbrick-stale` SessionStart hook.
 - `src/graphbrick/init.py`: `graphbrick init`, which connects a project.
+- `src/graphbrick/files.py`: the brick file format (one Markdown file per brick, for git).
+- `src/graphbrick/commands.py`: `graphbrick export` and `graphbrick check`.
 - `evals/`: retrieval and end-to-end evals.
 - `tests/`: pytest tests.
 

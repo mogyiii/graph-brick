@@ -3,7 +3,8 @@
   graphbrick init [PROJECT] [--mcp local|project|none] [--db PATH]
 
 It sets up, in PROJECT (default: the current folder):
-  1. the database:  .graphbrick/graphbrick.db (empty, with the schema);
+  1. the graph:     .graphbrick/bricks/ (one file per brick, for git) and the local
+                    index .graphbrick/graphbrick.db, kept out of git by .graphbrick/.gitignore;
   2. the MCP server: `claude mcp add -s local` (default), or the project's .mcp.json;
   3. CLAUDE.md:      the "graphbrick first" block that makes Claude use the graph;
   4. .claude/settings.json: the SessionStart hook that lists outdated bricks.
@@ -53,12 +54,22 @@ def _posix(p: Path) -> str:
     return p.resolve().as_posix()
 
 
+DB_GITIGNORE = "# local index and usage log; the bricks/ folder is the graph\n*.db\n*.db-wal\n*.db-shm\n"
+
+
 def init_db(db: Path) -> str:
-    if db.is_file():
-        return f"database: already there ({db})"
-    db.parent.mkdir(parents=True, exist_ok=True)
-    BrickStore(db, root=db.parent).close()
-    return f"database: created {db}"
+    """The brick files folder (the graph, kept in git) and the database (a local index)."""
+    bricks = db.parent / "bricks"
+    had = bricks.is_dir()
+    bricks.mkdir(parents=True, exist_ok=True)
+    gitignore = db.parent / ".gitignore"
+    if not gitignore.exists():
+        gitignore.write_text(DB_GITIGNORE, encoding="utf-8")
+    existed = db.is_file()
+    BrickStore(db, root=db.parent).close()  # writes the bricks of an older database as files
+    if had and existed:
+        return f"graph: already there ({bricks})"
+    return f"graph: {bricks} (commit it) + local index {db.name}"
 
 
 def init_mcp(project: Path, db: Path, mode: str, run: Runner = _run) -> str:
@@ -164,7 +175,7 @@ def main(argv: list[str] | None = None) -> int:
     for line in init_project(Path(a.project), a.db, a.mcp):
         print(line)
     print("Done. Restart Claude Code in the project so it loads the server and the hook. "
-          "If the database should stay out of git, add .graphbrick/ to .gitignore.")
+          "Commit .graphbrick/bricks/ (the graph); .graphbrick/.gitignore keeps the database out.")
     return 0
 
 
