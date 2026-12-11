@@ -98,3 +98,27 @@ def test_without_a_global_wall_nothing_changes(tmp_path, monkeypatch):
     finally:
         server._store.close()
         server._store = None
+
+
+def test_promote_copies_a_rewritten_brick_into_the_global_wall(walls):
+    walls.add_brick(title="Orchard config order", id="config-order",
+                    body="Orchard adds appsettings.json after the command line, so --Port is ignored.",
+                    source=["src/Program.cs#AddJsonFile", "https://learn.microsoft.com/aspnet/core/configuration"])
+    walls.add_brick(title="Test server", id="test-server", body="Use env vars.", builds_on=["config-order"])
+    out = walls.promote("config-order")
+    assert out.startswith("Error: Refused") and "'Orchard'" in out  # must be rewritten first
+    assert "link to it" in walls.promote("config-order", title="x", body="y", remove_from_project=True)
+    out = json.loads(walls.promote(
+        "config-order", new_id="dotnet-config-order", title=".NET host: config source order",
+        body="A source added later wins: appsettings.json added after the command line overrides --Port. "
+             "Environment variables added last win."))
+    assert out["id"] == "global:dotnet-config-order"
+    assert out["dropped_sources"] == ["src/Program.cs#AddJsonFile"]
+    brick = json.loads(walls.get_brick("global:dotnet-config-order"))
+    assert brick["source"] == "https://learn.microsoft.com/aspnet/core/configuration"
+    assert json.loads(walls.get_brick("config-order"))["id"] == "config-order"  # project brick kept
+    assert "exists already" in walls.promote("config-order", new_id="dotnet-config-order", title="a", body="b")
+    walls.add_brick(title="Line endings", id="eol", body="autocrlf turns LF into CRLF.")
+    out = json.loads(walls.promote("eol", remove_from_project=True))
+    assert out["removed_from_project"] == "eol"
+    assert "No brick" in walls.get_brick("eol")

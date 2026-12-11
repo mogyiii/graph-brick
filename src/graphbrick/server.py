@@ -12,13 +12,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 
 from . import globalwall
-from .store import BRICK_KINDS, EDGE_TYPES, MIN_CONTEXT_CHARS, STATUSES, WEAK_MATCH, BrickError, BrickStore
+from .store import (BRICK_KINDS, EDGE_TYPES, MIN_CONTEXT_CHARS, STATUSES, WEAK_MATCH, BrickError,
+                    BrickStore, norm_source, split_sources)
 
 INSTRUCTIONS = f"""\
 graphbrick is a layered knowledge graph. Knowledge is stored as small "bricks"
@@ -55,6 +57,8 @@ How to use it well:
   and search read it too; its bricks have ids like "global:ef-core-migrations".
   Save such general knowledge with add_brick(scope="global"): no project names,
   paths or files in it (it is refused otherwise), sources only URLs.
+  A project brick that turns out to hold for any project: promote(id, ...)
+  with the project-specific parts rewritten.
 - Plans (milestones, designs not built yet) go in bricks with status="planned".
   They are hidden from search and get_context unless include_planned=true, so
   they are never mistaken for existing code. When the feature is built, rewrite
@@ -358,6 +362,52 @@ def list_bricks(kind: str | None = None, tag: str | None = None, limit: int = 50
 def check_stale() -> str:
     """List bricks whose source file changed or disappeared since the brick was written."""
     return _safe(store().check_stale)
+
+
+@mcp.tool()
+def promote(
+    id: str,
+    title: str | None = None,
+    body: str | None = None,
+    tags: list[str] | None = None,
+    source: str | list[str] | None = None,
+    new_id: str | None = None,
+    remove_from_project: bool = False,
+) -> str:
+    """Copy a project brick into the global wall: knowledge that holds in any project.
+
+    Rewrite what is project-specific: give title / body / tags without project names, paths
+    or files (the global wall refuses them). Sources: only URLs carry over; give new ones
+    (docs, issues) in `source`. new_id: the global id, if the project id is project-specific.
+    remove_from_project: delete the project brick afterwards (refused while other project
+    bricks build on it: keep it then, it may say what is specific to this project).
+    """
+    def run():
+        g = _scoped("global")
+        p = store()
+        row = p._require(id)
+        sources = source if source is not None else [
+            s for s in split_sources(row["source"]) if re.match(r"^[a-z][a-z0-9+.-]*://", s, re.I)]
+        dropped = [s for s in split_sources(row["source"]) if s not in split_sources(norm_source(sources))]
+        gid = new_id[len(globalwall.PREFIX):] if new_id and new_id.startswith(globalwall.PREFIX) else (new_id or id)
+        if g.conn.execute("SELECT 1 FROM bricks WHERE id=?", (gid,)).fetchone():
+            raise BrickError(f"global:{gid} exists already; update it with add_brick(id='global:{gid}') "
+                             "or pick another new_id.")
+        dependents = [r[0] for r in p.conn.execute("SELECT DISTINCT src FROM edges WHERE dst=?", (id,))]
+        if remove_from_project and dependents:
+            raise BrickError(f"Not removed: {', '.join(dependents)} link to it. Promote without "
+                             "remove_from_project, and keep the project brick for what is specific here.")
+        out = g.upsert_brick(title or row["title"], body if body is not None else row["body"], id=gid,
+                             kind=row["kind"], tags=tags if tags is not None else row["tags"],
+                             source=sources or None, status=row["status"])
+        out = _prefixed(out)
+        if dropped:
+            out["dropped_sources"] = dropped
+        if remove_from_project:
+            p.delete_brick(id)
+            out["removed_from_project"] = id
+        return out
+    return _safe(run)
 
 
 @mcp.tool()
