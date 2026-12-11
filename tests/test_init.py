@@ -40,7 +40,7 @@ def test_init_sets_up_everything_once(tmp_path):
 
     before = {p: p.read_bytes() for p in [tmp_path / "CLAUDE.md", settings, tmp_path / ".mcp.json"]}
     again = gi.init_project(tmp_path, mcp="project")
-    assert all("already" in line for line in again)
+    assert all("already" in line for line in again[:4])
     assert {p: p.read_bytes() for p in before} == before
 
 

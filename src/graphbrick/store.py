@@ -340,6 +340,9 @@ class BrickStore:
         self.bricks_dir = Path(bricks_dir) if bricks_dir else None
         self._signature: list | None = None  # folder listing at the last sync
         self.sync_problems: list[str] = []
+        # Called with a brick's would-be fields before every write; returns problems that
+        # refuse it (the global wall uses this to keep project names out).
+        self.write_guard = None
         self._lock = threading.RLock()
         self.match_strength: float | None = None  # see resolve()
         self.last_ids: list[str] | None = None  # bricks the last read call returned, for the usage log
@@ -657,6 +660,14 @@ class BrickStore:
             if not brick_id:
                 raise BrickError("Give either an id (to update) or a title (to create).")
             existing = self.conn.execute("SELECT * FROM bricks WHERE id=?", (brick_id,)).fetchone()
+            if self.write_guard:
+                merged = dict(existing) if existing else {}
+                merged.update({k: v for k, v in {"id": brick_id, "title": title, "body": body,
+                               "tags": _norm_tags(tags) if tags is not None else None,
+                               "source": source}.items() if v is not None})
+                problems = self.write_guard(merged)
+                if problems:
+                    raise BrickError("Refused: " + " ".join(problems))
             now = _now()
             if existing is None:
                 if not title:
@@ -959,6 +970,9 @@ class BrickStore:
         max_chars: int = 6000,
         include_related: bool = True,
         include_planned: bool = False,
+        id_prefix: str = "",
+        heading: str | None = None,
+        warn_weak: bool = True,
     ) -> str:
         """Minimal, foundations-first context for a brick id or a free-text topic.
 
@@ -1026,17 +1040,17 @@ class BrickStore:
             if bid in stale:
                 flags.append("SOURCE CHANGED, may be stale")
             flag = f" [{'; '.join(flags)}]" if flags else ""
-            lines = [f"\n## {r['title']} ({bid}, {r['kind']}){flag}"]
+            lines = [f"\n## {r['title']} ({id_prefix}{bid}, {r['kind']}){flag}"]
             if r["body"]:
                 lines.append(r["body"])
             if r["source"]:
                 lines.append(f"source: {r['source']}")
             return "\n".join(lines)
 
-        header = (f"# Context for: {target}\n"
-                  f"{len(dist)} bricks (depth <= {depth}); full text for the most relevant, foundations first.")
+        header = heading or (f"# Context for: {target}\n"
+                             f"{len(dist)} bricks (depth <= {depth}); full text for the most relevant, foundations first.")
         strength = self.match_strength
-        if strength is not None and strength < WEAK_MATCH:
+        if warn_weak and strength is not None and strength < WEAK_MATCH:
             header += (f"\nWEAK MATCH: the best brick covers only {strength:.0%} of the query. The answer"
                        " is probably not in the graph: say so rather than guess, or search other words.")
         ranked = sorted(dist, key=priority)
@@ -1076,9 +1090,9 @@ class BrickStore:
             for k, bid in enumerate(omitted):
                 rest = len(omitted) - k - 1
                 tail = f", +{rest} more" if rest else ""
-                if len(out) + 1 + len(prefix) + len(", ".join(shown + [bid])) + len(tail) > max_chars:
+                if len(out) + 1 + len(prefix) + len(", ".join(shown + [id_prefix + bid])) + len(tail) > max_chars:
                     break
-                shown.append(bid)
+                shown.append(id_prefix + bid)
             more = len(omitted) - len(shown)
             fit(prefix + ", ".join(shown) + (f", +{more} more" if more and shown else f"{more} bricks" if more else ""))
 
@@ -1097,7 +1111,7 @@ class BrickStore:
                 for e in rel_edges:
                     if e["src"] in blocks and e["dst"] in blocks:
                         continue  # both shown in full: the edge says nothing new
-                    if not fit(f"- {e['src']} -{e['type']}-> {e['dst']}"):
+                    if not fit(f"- {id_prefix}{e['src']} -{e['type']}-> {id_prefix}{e['dst']}"):
                         break
         self.last_ids = list(blocks)
         return out

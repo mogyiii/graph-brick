@@ -207,6 +207,23 @@ last good version in the index until it is fixed.
 An existing database moves to files with `graphbrick export --root <project>` (also automatic
 once `.graphbrick/bricks/` exists). The usage log stays local.
 
+## Global wall: knowledge for every project
+
+Some knowledge belongs to no single project: technology gotchas, tool behaviour, your own working
+rules. `graphbrick init --global` creates a global wall in `~/.graphbrick/global/`
+(`GRAPHBRICK_GLOBAL` overrides), laid out like a project graph: `bricks/*.md` (it can be its own
+private git repo) and a local index.
+
+- `get_context` and `search` read both walls. Project bricks come first; when the global wall
+  matches the topic well, it gets the rest of the budget in its own section. Its bricks have ids
+  like `global:git-autocrlf`, which `get_brick`, `link`, `delete_brick` and the rest accept.
+- `add_brick(scope="global")` writes there; `overview` and `list_bricks` take `scope` too.
+- **Guard:** every project connected with `graphbrick init` (once a global wall exists) goes on a
+  local list, `projects.json` (not committed). A global brick that names one of them (folder name,
+  or extra names given with `--name`) or contains its path is refused, and its sources may only be
+  URLs. So a private project cannot leak into knowledge shared with other projects.
+- Without a global wall nothing changes.
+
 ## Connect to Claude Desktop (or another MCP client)
 
 `claude_desktop_config.json`:
@@ -283,6 +300,7 @@ run, before the `CLAUDE.md` block, showed the same savings with the hint and no 
 - `src/graphbrick/init.py`: `graphbrick init`, which connects a project.
 - `src/graphbrick/files.py`: the brick file format (one Markdown file per brick, for git).
 - `src/graphbrick/commands.py`: `graphbrick export` and `graphbrick check`.
+- `src/graphbrick/globalwall.py`: the global wall and its guard.
 - `evals/`: retrieval and end-to-end evals.
 - `tests/`: pytest tests.
 

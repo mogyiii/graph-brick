@@ -7,7 +7,9 @@ It sets up, in PROJECT (default: the current folder):
                     index .graphbrick/graphbrick.db, kept out of git by .graphbrick/.gitignore;
   2. the MCP server: `claude mcp add -s local` (default), or the project's .mcp.json;
   3. CLAUDE.md:      the "graphbrick first" block that makes Claude use the graph;
-  4. .claude/settings.json: the SessionStart hook that lists outdated bricks.
+  4. .claude/settings.json: the SessionStart hook that lists outdated bricks;
+  5. the global wall (--global creates it): the project goes on its guard list, so no
+     global brick can name it.
 
 Every step is skipped if it is already done, so running it again is safe.
 """
@@ -21,6 +23,7 @@ import sys
 from pathlib import Path
 from typing import Callable
 
+from . import globalwall
 from .store import BrickStore
 
 SERVER_NAME = "graphbrick"
@@ -153,14 +156,30 @@ def _write_json(path: Path, data: dict) -> None:
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def init_global(project: Path, create: bool, names: list[str] | None) -> str:
+    """Create the global wall if asked, and put the project on its guard list (always, once
+    a global wall exists), so its name can never end up in a global brick."""
+    folder = globalwall.global_dir()
+    if create and not globalwall.is_on(folder):
+        globalwall.create(folder)
+        made = f"created {folder}, "
+    elif globalwall.is_on(folder):
+        made = ""
+    else:
+        return "global wall: none on this machine (graphbrick init --global creates one)"
+    known = globalwall.register(project, names, folder)
+    return f"global wall: {made}this project is guarded as {', '.join(known)}"
+
+
 def init_project(project: Path, db: Path | None = None, mcp: str = "local",
-                 run: Runner = _run) -> list[str]:
+                 run: Runner = _run, global_wall: bool = False,
+                 names: list[str] | None = None) -> list[str]:
     project = project.resolve()
     if not project.is_dir():
         raise SystemExit(f"graphbrick init: no such folder: {project}")
     db = (project / (db or Path(".graphbrick/graphbrick.db"))).resolve()
     return [init_db(db), init_mcp(project, db, mcp, run), init_claude_md(project),
-            init_hook(project, db)]
+            init_hook(project, db), init_global(project, global_wall, names)]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -171,8 +190,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mcp", choices=["local", "project", "none"], default="local",
                     help="where to register the MCP server: local = `claude mcp add -s local` "
                          "(only you, this folder; default), project = .mcp.json (shared), none")
+    ap.add_argument("--global", dest="global_wall", action="store_true",
+                    help="also create the global wall (~/.graphbrick/global, or GRAPHBRICK_GLOBAL): "
+                         "knowledge shared by all your projects")
+    ap.add_argument("--name", action="append", default=[],
+                    help="another name the project is known by (repeatable); global bricks may not "
+                         "contain it. The folder name is always on the list")
     a = ap.parse_args(argv)
-    for line in init_project(Path(a.project), a.db, a.mcp):
+    for line in init_project(Path(a.project), a.db, a.mcp, global_wall=a.global_wall, names=a.name):
         print(line)
     print("Done. Restart Claude Code in the project so it loads the server and the hook. "
           "Commit .graphbrick/bricks/ (the graph); .graphbrick/.gitignore keeps the database out.")

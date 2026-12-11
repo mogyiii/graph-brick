@@ -17,7 +17,8 @@ from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 
-from .store import BRICK_KINDS, EDGE_TYPES, STATUSES, BrickError, BrickStore
+from . import globalwall
+from .store import BRICK_KINDS, EDGE_TYPES, MIN_CONTEXT_CHARS, STATUSES, WEAK_MATCH, BrickError, BrickStore
 
 INSTRUCTIONS = f"""\
 graphbrick is a layered knowledge graph. Knowledge is stored as small "bricks"
@@ -49,6 +50,11 @@ How to use it well:
   answer from loosely related bricks.
 - If get_context flags a brick as OUTDATED or SOURCE CHANGED, verify it against
   the source and update it.
+- There may also be a GLOBAL wall: knowledge that belongs to no single project
+  (technology gotchas, tool behaviour, the user's working rules). get_context
+  and search read it too; its bricks have ids like "global:ef-core-migrations".
+  Save such general knowledge with add_brick(scope="global"): no project names,
+  paths or files in it (it is refused otherwise), sources only URLs.
 - Plans (milestones, designs not built yet) go in bricks with status="planned".
   They are hidden from search and get_context unless include_planned=true, so
   they are never mistaken for existing code. When the feature is built, rewrite
@@ -60,6 +66,8 @@ Statuses: {", ".join(STATUSES)}.
 
 mcp = MCPServer("graphbrick", instructions=INSTRUCTIONS)
 _store: BrickStore | None = None
+_global: BrickStore | None = None
+GLOBAL_SHARE = 0.35  # of get_context's budget kept for the global wall when it matches well
 
 
 def store() -> BrickStore:
@@ -74,6 +82,110 @@ def store() -> BrickStore:
     except OSError:
         pass
     return _store
+
+
+def global_store() -> BrickStore | None:
+    """The global wall, if this machine has one (graphbrick init --global)."""
+    global _global
+    if _global is None:
+        if not globalwall.is_on():
+            return None
+        _global = globalwall.open_store()
+    try:
+        _global.sync()
+    except OSError:
+        pass
+    return _global
+
+
+def _route(brick_id: str) -> tuple[BrickStore, str]:
+    """'global:x' -> (global wall, 'x'); anything else -> (project, id)."""
+    if brick_id.startswith(globalwall.PREFIX):
+        g = global_store()
+        if g is None:
+            raise BrickError("There is no global wall on this machine (graphbrick init --global).")
+        return g, brick_id[len(globalwall.PREFIX):]
+    return store(), brick_id
+
+
+def _scoped(scope: str) -> BrickStore:
+    if scope == "global":
+        g = global_store()
+        if g is None:
+            raise BrickError("There is no global wall on this machine (graphbrick init --global).")
+        return g
+    if scope != "project":
+        raise BrickError("scope is 'project' or 'global'.")
+    return store()
+
+
+def _prefixed(result, prefix: str = globalwall.PREFIX):
+    """Mark the ids in a global-wall result."""
+    if isinstance(result, list):
+        return [_prefixed(x, prefix) for x in result]
+    if isinstance(result, dict):
+        out = dict(result)
+        for k in ("id", "deleted"):
+            if isinstance(out.get(k), str):
+                out[k] = prefix + out[k]
+        for k in ("similar", "out_edges", "in_edges", "orphaned_dependents"):
+            if k in out:
+                out[k] = _prefixed(out[k], prefix)
+        if isinstance(out.get("linked"), str):
+            out["linked"] = " ".join(prefix + w if i in (0, 2) else w
+                                     for i, w in enumerate(out["linked"].split(" ")))
+        return out
+    if isinstance(result, str):
+        return prefix + result
+    return result
+
+
+def _call(brick_id: str, fn_name: str, *args, **kwargs):
+    st, local = _route(brick_id)
+    result = getattr(st, fn_name)(local, *args, **kwargs)
+    return _prefixed(result) if st is not store() else result
+
+
+def _context(topic: str, depth: int, max_chars: int, include_related: bool, include_planned: bool) -> str:
+    """Project context first; the global wall gets the rest of the budget when it matches well."""
+    p = store()
+    g = global_store()
+    if topic.startswith(globalwall.PREFIX):
+        if g is None:
+            raise BrickError("There is no global wall on this machine (graphbrick init --global).")
+        return g.get_context(topic[len(globalwall.PREFIX):], depth=depth, max_chars=max_chars,
+                             include_related=include_related, include_planned=include_planned,
+                             id_prefix=globalwall.PREFIX)
+    g_strong = False
+    if g is not None and g.conn.execute("SELECT 1 FROM bricks LIMIT 1").fetchone():
+        g.resolve(topic, include_planned=include_planned)
+        g_strong = g.match_strength is not None and g.match_strength >= WEAK_MATCH
+    budget = int(max_chars * (1 - GLOBAL_SHARE)) if g_strong else max_chars
+    out = p.get_context(topic, depth=depth, max_chars=budget, include_related=include_related,
+                        include_planned=include_planned, warn_weak=not g_strong)
+    if not g_strong:
+        return out
+    project_ids = p.last_ids
+    if out.startswith("Nothing found"):
+        out = f"# Context for: {topic}\nNothing in this project's graph."
+    room = max_chars - len(out) - 2
+    if room >= MIN_CONTEXT_CHARS:
+        heading = "# General knowledge (global wall, not specific to this project)"
+        out += "\n\n" + g.get_context(topic, depth=depth, max_chars=room, include_related=include_related,
+                                       include_planned=include_planned, id_prefix=globalwall.PREFIX,
+                                       heading=heading, warn_weak=False)
+    p.last_ids = project_ids
+    return out
+
+
+def _search(query: str, limit: int, include_planned: bool) -> list[dict]:
+    hits = [dict(h, wall="project") for h in store().search(query, limit=limit, include_planned=include_planned)]
+    g = global_store()
+    if g is not None:
+        hits += [dict(_prefixed(h), wall="global") for h in g.search(query, limit=limit,
+                                                                     include_planned=include_planned)]
+        hits.sort(key=lambda h: -h["strength"])
+    return hits[:limit]
 
 
 def _ok(data) -> str:
@@ -114,8 +226,7 @@ def get_context(topic: str, depth: int = 3, max_chars: int = 6000, include_relat
     include_planned: also use planned bricks (features not built yet), e.g. when
                      starting work on a milestone.
     """
-    return _safe(store().get_context, topic, depth=depth, max_chars=max_chars,
-                 include_related=include_related, include_planned=include_planned)
+    return _safe(_context, topic, depth, max_chars, include_related, include_planned)
 
 
 @mcp.tool()
@@ -124,13 +235,13 @@ def search(query: str, limit: int = 10, include_planned: bool = False) -> str:
 
     include_planned: also return planned bricks (features not built yet).
     """
-    return _safe(store().search, query, limit=limit, include_planned=include_planned)
+    return _safe(_search, query, limit, include_planned)
 
 
 @mcp.tool()
 def get_brick(id: str) -> str:
-    """Read one brick in full, with its incoming and outgoing edges."""
-    return _safe(store().get_brick, id)
+    """Read one brick in full, with its incoming and outgoing edges ("global:x" for the global wall)."""
+    return _safe(_call, id, "get_brick")
 
 
 @mcp.tool()
@@ -144,6 +255,7 @@ def add_brick(
     builds_on: list[str] | None = None,
     part_of: list[str] | None = None,
     status: str | None = None,
+    scope: str = "project",
 ) -> str:
     """Create a brick, or update an existing one (pass its id; only given fields change).
 
@@ -158,9 +270,28 @@ def add_brick(
     builds_on: ids of prerequisite bricks. part_of: ids of bricks this is a component of.
     status: built (default) | planned (a milestone or design not built yet; hidden
             from search and get_context unless asked for).
+    scope: project (default) | global: general knowledge useful in any project (no
+           project names, paths or files; sources only URLs). An id "global:x" also
+           means the global wall.
     """
-    return _safe(store().upsert_brick, title, body, id=id, kind=kind, tags=tags,
-                 source=source, builds_on=builds_on, part_of=part_of, status=status)
+    if id and id.startswith(globalwall.PREFIX):
+        scope, id = "global", id[len(globalwall.PREFIX):]
+    strip = lambda ids: [i[len(globalwall.PREFIX):] if i.startswith(globalwall.PREFIX) else i for i in ids or []]
+
+    def run():
+        st = _scoped(scope)
+        if scope == "global":
+            result = st.upsert_brick(title, body, id=id, kind=kind, tags=tags, source=source,
+                                     builds_on=strip(builds_on) or None, part_of=strip(part_of) or None,
+                                     status=status)
+            return _prefixed(result)
+        for ref in [*(builds_on or []), *(part_of or [])]:
+            if ref.startswith(globalwall.PREFIX):
+                raise BrickError("Links from a project brick to the global wall come in a later version; "
+                                 "mention the global brick in the body for now.")
+        return st.upsert_brick(title, body, id=id, kind=kind, tags=tags, source=source,
+                               builds_on=builds_on, part_of=part_of, status=status)
+    return _safe(run)
 
 
 @mcp.tool()
@@ -170,32 +301,57 @@ def link(src: str, dst: str, type: str = "builds_on", note: str = "") -> str:
     builds_on: src needs dst first | part_of: src is a component of dst |
     example_of | supersedes: src replaces dst | contradicts | related
     """
-    return _safe(store().link, src, dst, type, note)
+    def run():
+        (s1, a), (s2, b) = _route(src), _route(dst)
+        if s1 is not s2:
+            raise BrickError("Both bricks must be in the same wall (project or global) for now.")
+        result = s1.link(a, b, type, note)
+        return _prefixed(result) if s1 is not store() else result
+    return _safe(run)
 
 
 @mcp.tool()
 def unlink(src: str, dst: str, type: str | None = None) -> str:
     """Remove the edge(s) from src to dst (all types if type is omitted)."""
-    return _safe(store().unlink, src, dst, type)
+    def run():
+        (s1, a), (s2, b) = _route(src), _route(dst)
+        if s1 is not s2:
+            raise BrickError("Both bricks must be in the same wall (project or global).")
+        return s1.unlink(a, b, type)
+    return _safe(run)
 
 
 @mcp.tool()
 def impact(id: str, depth: int = 5) -> str:
     """List bricks that build on this one, directly or indirectly: what to re-check if it changes."""
-    return _safe(store().impact, id, depth=depth)
+    return _safe(_call, id, "impact", depth=depth)
 
 
 @mcp.tool()
-def overview() -> str:
-    """Size of the graph, kinds, edge counts, main foundation bricks and top tags."""
-    return _safe(store().overview)
+def overview(scope: str = "project") -> str:
+    """Size of the graph, kinds, edge counts, main foundation bricks and top tags.
+
+    scope: project (default) | global (the global wall, if there is one).
+    """
+    def run():
+        result = _scoped(scope).overview()
+        if scope == "project" and global_store() is not None:
+            result = dict(result, global_wall=global_store().conn.execute("SELECT count(*) FROM bricks").fetchone()[0])
+        return result
+    return _safe(run)
 
 
 @mcp.tool()
 def list_bricks(kind: str | None = None, tag: str | None = None, limit: int = 50,
-                status: str | None = None) -> str:
-    """List brick ids and titles, optionally filtered by kind, tag or status (built | planned)."""
-    return _safe(store().list_bricks, kind=kind, tag=tag, limit=limit, status=status)
+                status: str | None = None, scope: str = "project") -> str:
+    """List brick ids and titles, optionally filtered by kind, tag or status (built | planned).
+
+    scope: project (default) | global.
+    """
+    def run():
+        result = _scoped(scope).list_bricks(kind=kind, tag=tag, limit=limit, status=status)
+        return _prefixed(result) if scope == "global" else result
+    return _safe(run)
 
 
 @mcp.tool()
@@ -206,8 +362,8 @@ def check_stale() -> str:
 
 @mcp.tool()
 def delete_brick(id: str) -> str:
-    """Delete a brick and its edges. Reports bricks that built on it."""
-    return _safe(store().delete_brick, id)
+    """Delete a brick and its edges. Reports bricks that built on it ("global:x" for the global wall)."""
+    return _safe(_call, id, "delete_brick")
 
 
 @mcp.tool()
