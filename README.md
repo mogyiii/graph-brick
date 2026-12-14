@@ -249,6 +249,32 @@ private git repo) and a local index.
 npx @modelcontextprotocol/inspector uv --directory D:/Projects/graphbrick run graphbrick
 ```
 
+## Does it help? Measure sessions
+
+`graphbrick measure` reads Claude Code transcripts (`~/.claude/projects/...`) and reports, per
+session: active minutes, user turns, model calls, tokens and their input-equivalent cost (cache
+write 1.25x, cache read 0.1x, output 5x), and tool use: reads and shell searches, how many
+characters they returned, edits (also `sed -i`, redirects and heredoc scripts), graphbrick calls,
+and how much was read before the first edit.
+
+```
+graphbrick measure --project D:/path/to/project --last 3
+graphbrick measure --last 1 --record results.csv --task my-task --arm off
+```
+
+To compare the same task with and without the graph, run it twice from the same commit, each on
+its own branch, from the command line:
+
+- with the graph: `claude --strict-mcp-config --mcp-config graph-on.json`, where
+  `graph-on.json` holds only the graphbrick server (`{"mcpServers": {"graphbrick": {...}}}`, as
+  `claude mcp get graphbrick` shows it);
+- without: `GRAPHBRICK_OFF=1` in the environment (the SessionStart hook stays silent) and
+  `claude --strict-mcp-config --mcp-config off.json` with `{"mcpServers": {}}`.
+
+Alternate which arm goes first, give both the same first message, keep Claude's memory folder the
+same for both runs, then `--record` each session and judge the two results yourself before
+looking at the numbers. A few pairs show a direction, not proof.
+
 ## Evals
 
 **Retrieval** (no LLM, fast): does search find the right brick, and does `get_context` return it in
@@ -301,6 +327,7 @@ run, before the `CLAUDE.md` block, showed the same savings with the hint and no 
 - `src/graphbrick/files.py`: the brick file format (one Markdown file per brick, for git).
 - `src/graphbrick/commands.py`: `graphbrick export` and `graphbrick check`.
 - `src/graphbrick/globalwall.py`: the global wall and its guard.
+- `src/graphbrick/measure.py`: `graphbrick measure`, session cost from transcripts.
 - `evals/`: retrieval and end-to-end evals.
 - `tests/`: pytest tests.
 

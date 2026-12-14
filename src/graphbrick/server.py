@@ -433,6 +433,9 @@ def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] in ("check", "export"):
         from .commands import main as command_main
         sys.exit(command_main(sys.argv[1:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "measure":
+        from .measure import main as measure_main
+        sys.exit(measure_main(sys.argv[2:]))
     mcp.run()
 
 

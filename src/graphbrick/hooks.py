@@ -51,6 +51,8 @@ def session_start(argv: list[str] | None = None) -> int:
     ap.add_argument("--db", default=os.environ.get("GRAPHBRICK_DB"))
     ap.add_argument("--root", default=os.environ.get("GRAPHBRICK_ROOT"))
     a = ap.parse_args(argv)
+    if os.environ.get("GRAPHBRICK_OFF"):  # a session run without the graph (experiments)
+        return 0
     try:
         # a fresh clone has the brick files but no database yet: the store builds it from them
         if not a.db or not (Path(a.db).is_file() or (Path(a.db).parent / "bricks").is_dir()):
