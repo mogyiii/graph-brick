@@ -1,8 +1,12 @@
-"""Claude Code hook: at session start, tell Claude which bricks may be out of date.
+"""Claude Code hook: at session start, show Claude what the graph holds and what may be out of date.
+
+The catalog lists every brick by id and title. Claude rarely calls the graph on its own, and a
+keyword search cannot do it for Claude: prompts are often in another language than the bricks.
+From the catalog Claude can pick the bricks that touch the task by meaning and read them.
 
 A brick whose `source` file changed (or vanished) since it was written may describe old
-behaviour. This hook lists them as extra context for the session, so Claude re-checks them
-against the source and fixes or re-confirms them while it works.
+behaviour. This hook lists them too, so Claude re-checks them against the source and fixes
+or re-confirms them while it works.
 
 Register as a SessionStart hook:
   uv --directory /path/to/graphbrick run graphbrick-stale --db .graphbrick/graphbrick.db --root .
@@ -17,9 +21,36 @@ import os
 import sys
 from pathlib import Path
 
+from . import globalwall
 from .store import BrickStore
 
 MAX_LISTED = 20
+MAX_CATALOG_CHARS = 10000  # about 2.5k tokens: the whole catalog of a graph of ~120 bricks
+
+
+def catalog_message(bricks: list[dict], general: list[dict] = ()) -> str:
+    """Every brick as `- id: title`, project first, then the global wall, within MAX_CATALOG_CHARS."""
+    lines = [f"- {b['id']}: {b['title']}" + (" [planned]" if b["status"] == "planned" else "")
+             for b in bricks]
+    if general:
+        lines.append("General knowledge (global wall, not specific to this project):")
+        lines += [f"- {globalwall.PREFIX}{b['id']}: {b['title']}" for b in general]
+    head = (
+        f"graphbrick: this project's knowledge graph holds {len(bricks)} brick(s): the decisions, rules "
+        "and pitfalls that the code does not show. Before you start a task, find the bricks below "
+        "that it touches (titles are in English: match them by meaning, whatever language the task "
+        "is in) and read them with get_brick, or get_context(<id>) for a brick with its "
+        "foundations. Do this before reading code; skip it for a task the list does not touch. "
+        "Do not mention this list to the user.\n"
+    )
+    out, used = [], len(head)
+    for i, line in enumerate(lines):
+        if used + len(line) + 1 > MAX_CATALOG_CHARS:
+            out.append(f"- ... and {len(lines) - i} more (list_bricks or search shows them)")
+            break
+        out.append(line)
+        used += len(line) + 1
+    return head + "\n".join(out)
 
 
 def stale_message(stale: list[dict]) -> str:
@@ -46,13 +77,34 @@ def errors_message(errors: list[str]) -> str:
     )
 
 
+def _all_bricks(store: BrickStore) -> list[dict]:
+    return [dict(r) for r in store.conn.execute("SELECT id, title, status FROM bricks ORDER BY id")]
+
+
+def _global_bricks() -> list[dict]:
+    """The global wall's bricks, or none: a broken global wall must not hide the project's catalog."""
+    try:
+        if not globalwall.is_on():
+            return []
+        g = globalwall.open_store()
+        try:
+            return [b for b in _all_bricks(g) if b["status"] != "planned"]
+        finally:
+            g.close()
+    except Exception:
+        return []
+
+
 def session_start(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="List stale graphbrick bricks as SessionStart context.")
     ap.add_argument("--db", default=os.environ.get("GRAPHBRICK_DB"))
     ap.add_argument("--root", default=os.environ.get("GRAPHBRICK_ROOT"))
+    ap.add_argument("--no-catalog", action="store_true", help="only report stale and broken bricks")
     a = ap.parse_args(argv)
     if os.environ.get("GRAPHBRICK_OFF"):  # a session run without the graph (experiments)
         return 0
+    catalog_on = not a.no_catalog and os.environ.get("GRAPHBRICK_CATALOG", "1").lower() not in (
+        "0", "false", "no", "off")
     try:
         # a fresh clone has the brick files but no database yet: the store builds it from them
         if not a.db or not (Path(a.db).is_file() or (Path(a.db).parent / "bricks").is_dir()):
@@ -61,9 +113,12 @@ def session_start(argv: list[str] | None = None) -> int:
         try:
             errors = store.check()["errors"] if store.files_on() else []
             stale = store.check_stale()
+            bricks = _all_bricks(store) if catalog_on else []
         finally:
             store.close()
-        parts = ([errors_message(errors)] if errors else []) + ([stale_message(stale)] if stale else [])
+        general = _global_bricks() if bricks else []
+        parts = ([catalog_message(bricks, general)] if bricks else []) \
+            + ([errors_message(errors)] if errors else []) + ([stale_message(stale)] if stale else [])
         if parts:
             out = {"hookSpecificOutput": {"hookEventName": "SessionStart",
                                           "additionalContext": "\n\n".join(parts)}}

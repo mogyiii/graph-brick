@@ -136,12 +136,22 @@ Without such a line Claude never used the graph in our end-to-end test (`evals/a
 block in the project's `CLAUDE.md` and nothing else, it used the graph on all 20 questions, answered all 16 in-graph questions correctly (files only: 13 correct, 3 partial), and
 needed 22% less cost and 43% fewer turns than reading the files. See [Evals](#evals).
 
-## Flag outdated bricks at session start
+## Session start: the catalog and outdated bricks
 
-The `graphbrick-stale` command runs as a Claude Code SessionStart hook. If a brick's source file
-changed or disappeared, it puts the list into Claude's context at the start of the session, with the
-instruction to check the brick and fix it (or re-confirm it). It prints nothing when every brick is
-fresh, and on any error it exits 0 quietly, so it never blocks a session.
+The `graphbrick-stale` command runs as a Claude Code SessionStart hook. It puts two things into
+Claude's context at the start of the session:
+
+- **The catalog:** every brick as `id: title`, then the global wall's, with the instruction to read
+  the bricks a task touches before reading code. In real sessions Claude called the graph only 2–11
+  times in 20–40 minutes of work, and a keyword search on the prompt cannot pick for it: prompts are
+  often in another language than the bricks. From the titles Claude matches by meaning. The catalog is
+  capped at 10,000 characters (about 2.5k tokens; ~120 bricks fit). Turn it off with `--no-catalog`
+  or `GRAPHBRICK_CATALOG=0`.
+- **Outdated bricks:** if a brick's source file changed or disappeared, the list of them, with the
+  instruction to check the brick and fix it (or re-confirm it).
+
+It prints nothing for an empty graph, and on any error it exits 0 quietly, so it never blocks a
+session.
 
 In the project's `.claude/settings.json`:
 
@@ -322,7 +332,7 @@ run, before the `CLAUDE.md` block, showed the same savings with the hint and no 
 
 - `src/graphbrick/store.py`: the graph logic (SQLite, recursive CTEs, FTS5). Usable without MCP.
 - `src/graphbrick/server.py`: thin MCP layer (`mcp` SDK 2.x, MCPServer) and the usage instructions for the AI.
-- `src/graphbrick/hooks.py`: the `graphbrick-stale` SessionStart hook.
+- `src/graphbrick/hooks.py`: the `graphbrick-stale` SessionStart hook (catalog and outdated bricks).
 - `src/graphbrick/init.py`: `graphbrick init`, which connects a project.
 - `src/graphbrick/files.py`: the brick file format (one Markdown file per brick, for git).
 - `src/graphbrick/commands.py`: `graphbrick export` and `graphbrick check`.
