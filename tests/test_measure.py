@@ -50,6 +50,19 @@ def test_measure_counts_a_session(tmp_path):
     assert [(r["task"], r["arm"], r["edits"]) for r in rows] == [("gate", "on", "2"), ("gate", "off", "2")]
 
 
+def test_a_message_split_over_lines_counts_every_tool_call_once(tmp_path):
+    # Claude Code writes one line per content block, each carrying the same message id and usage.
+    split = [_assistant("m1", "2026-12-14T10:00:05Z", [(n, {})]) for n in
+             ("mcp__graphbrick__get_context", "Read", "Edit")]
+    for i, line in enumerate(split):
+        line["message"]["content"][0]["id"] = f"t{i}"
+    path = tmp_path / "s.jsonl"
+    path.write_text("\n".join(json.dumps(x) for x in split + split[:1]), encoding="utf-8")
+    m = measure(path)
+    assert m["model_calls"] == 1 and m["output"] == 100
+    assert (m["tools"], m["graphbrick"], m["reads"], m["edits"]) == (3, 1, 1, 1)
+
+
 def test_hook_is_silent_in_a_session_without_the_graph(tmp_path, monkeypatch, capsys):
     from graphbrick.store import BrickStore
     db = tmp_path / ".graphbrick" / "g.db"

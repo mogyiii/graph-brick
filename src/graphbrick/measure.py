@@ -60,8 +60,9 @@ def _kind(name: str, tool_input: dict) -> str:
 
 
 def measure(path: Path) -> dict:
-    """Totals of one transcript. Streamed lines repeat a message: counted once per message id."""
+    """Totals of one transcript. Tokens count once per message id, tool calls once per call id."""
     seen: set[str] = set()
+    tool_ids: set[str] = set()
     stamps: list[str] = []
     m = dict.fromkeys(["model_calls", "input", "cache_write", "cache_read", "output", "tools",
                        "reads", "searches", "edits", "graphbrick", "subagents", "user_turns", "read_chars"], 0)
@@ -91,20 +92,22 @@ def measure(path: Path) -> dict:
         if e.get("type") != "assistant" or not msg.get("usage"):
             continue
         mid = msg.get("id") or e.get("uuid")
-        if mid in seen:
-            continue
-        seen.add(mid)
-        u = msg["usage"]
-        tokens = {"input": u.get("input_tokens", 0), "cache_write": u.get("cache_creation_input_tokens", 0),
-                  "cache_read": u.get("cache_read_input_tokens", 0), "output": u.get("output_tokens", 0)}
-        for k, v in tokens.items():
-            m[k] += v
-        m["model_calls"] += 1
-        if not edited:
-            before_edit["equiv"] += sum(WEIGHTS[k] * v for k, v in tokens.items())
+        if mid not in seen:
+            seen.add(mid)
+            u = msg["usage"]
+            tokens = {"input": u.get("input_tokens", 0), "cache_write": u.get("cache_creation_input_tokens", 0),
+                      "cache_read": u.get("cache_read_input_tokens", 0), "output": u.get("output_tokens", 0)}
+            for k, v in tokens.items():
+                m[k] += v
+            m["model_calls"] += 1
+            if not edited:
+                before_edit["equiv"] += sum(WEIGHTS[k] * v for k, v in tokens.items())
+        # One message is written as several lines, one content block each: tool calls are
+        # spread over them, so they count once per tool_use id, not per message.
         for c in msg.get("content") or []:
-            if not isinstance(c, dict) or c.get("type") != "tool_use":
+            if not isinstance(c, dict) or c.get("type") != "tool_use" or c.get("id") in tool_ids:
                 continue
+            tool_ids.add(c.get("id"))
             name, tool_input = c.get("name", ""), c.get("input") or {}
             m["tools"] += 1
             kind = _kind(name, tool_input)
