@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 
 from . import globalwall
+from .branches import unmerged, unmerged_message
 from .store import BrickStore
 
 MAX_LISTED = 20
@@ -30,7 +31,7 @@ MAX_CATALOG_CHARS = 10000  # about 2.5k tokens: the whole catalog of a graph of 
 
 def catalog_message(bricks: list[dict], general: list[dict] = ()) -> str:
     """Every brick as `- id: title`, project first, then the global wall, within MAX_CATALOG_CHARS."""
-    lines = [f"- {b['id']}: {b['title']}" + (" [planned]" if b["status"] == "planned" else "")
+    lines = [f"- {b['id']}: {b['title']}" + (f" [{b['status']}]" if b["status"] != "built" else "")
              for b in bricks]
     if general:
         lines.append("General knowledge (global wall, not specific to this project):")
@@ -77,6 +78,19 @@ def errors_message(errors: list[str]) -> str:
     )
 
 
+def _env_on(name: str) -> bool:
+    return os.environ.get(name, "1").lower() not in ("0", "false", "no", "off")
+
+
+def _branches(root) -> str:
+    """The unmerged-branches message, or nothing (no git, no main branch, nothing unmerged)."""
+    try:
+        base, found = unmerged(root)
+    except Exception:
+        return ""
+    return unmerged_message(base, found) if found else ""
+
+
 def _all_bricks(store: BrickStore) -> list[dict]:
     return [dict(r) for r in store.conn.execute("SELECT id, title, status FROM bricks ORDER BY id")]
 
@@ -99,12 +113,13 @@ def session_start(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="List stale graphbrick bricks as SessionStart context.")
     ap.add_argument("--db", default=os.environ.get("GRAPHBRICK_DB"))
     ap.add_argument("--root", default=os.environ.get("GRAPHBRICK_ROOT"))
-    ap.add_argument("--no-catalog", action="store_true", help="only report stale and broken bricks")
+    ap.add_argument("--no-catalog", action="store_true", help="leave out the list of bricks")
+    ap.add_argument("--no-branches", action="store_true", help="leave out the unmerged branches")
     a = ap.parse_args(argv)
     if os.environ.get("GRAPHBRICK_OFF"):  # a session run without the graph (experiments)
         return 0
-    catalog_on = not a.no_catalog and os.environ.get("GRAPHBRICK_CATALOG", "1").lower() not in (
-        "0", "false", "no", "off")
+    catalog_on = not a.no_catalog and _env_on("GRAPHBRICK_CATALOG")
+    branches_on = not a.no_branches and _env_on("GRAPHBRICK_BRANCHES")
     try:
         # a fresh clone has the brick files but no database yet: the store builds it from them
         if not a.db or not (Path(a.db).is_file() or (Path(a.db).parent / "bricks").is_dir()):
@@ -117,12 +132,14 @@ def session_start(argv: list[str] | None = None) -> int:
         finally:
             store.close()
         general = _global_bricks() if bricks else []
-        parts = ([catalog_message(bricks, general)] if bricks else []) \
+        branches = _branches(a.root or Path(a.db).parent) if branches_on else ""
+        parts = ([catalog_message(bricks, general)] if bricks else []) + ([branches] if branches else []) \
             + ([errors_message(errors)] if errors else []) + ([stale_message(stale)] if stale else [])
         if parts:
             out = {"hookSpecificOutput": {"hookEventName": "SessionStart",
                                           "additionalContext": "\n\n".join(parts)}}
-            sys.stdout.write(json.dumps(out, ensure_ascii=False))
+            # ASCII JSON: a Windows console encoding cannot fail on a Hungarian commit subject
+            sys.stdout.write(json.dumps(out))
     except Exception:  # a broken graph must never break the session
         return 0
     return 0

@@ -136,9 +136,9 @@ Without such a line Claude never used the graph in our end-to-end test (`evals/a
 block in the project's `CLAUDE.md` and nothing else, it used the graph on all 20 questions, answered all 16 in-graph questions correctly (files only: 13 correct, 3 partial), and
 needed 22% less cost and 43% fewer turns than reading the files. See [Evals](#evals).
 
-## Session start: the catalog and outdated bricks
+## Session start: the catalog, unmerged branches and outdated bricks
 
-The `graphbrick-stale` command runs as a Claude Code SessionStart hook. It puts two things into
+The `graphbrick-stale` command runs as a Claude Code SessionStart hook. It puts three things into
 Claude's context at the start of the session:
 
 - **The catalog:** every brick as `id: title`, then the global wall's, with the instruction to read
@@ -147,6 +147,10 @@ Claude's context at the start of the session:
   often in another language than the bricks. From the titles Claude matches by meaning. The catalog is
   capped at 10,000 characters (about 2.5k tokens; ~120 bricks fit). Turn it off with `--no-catalog`
   or `GRAPHBRICK_CATALOG=0`.
+- **Unmerged branches:** the branches with commits that are not in the main branch (local and remote,
+  newest first, at most 15), each with its date and newest commit subject, so a task that one of them
+  already covers starts from that work. The branch checked out now is left out. Turn it off with
+  `--no-branches` or `GRAPHBRICK_BRANCHES=0`.
 - **Outdated bricks:** if a brick's source file changed or disappeared, the list of them, with the
   instruction to check the brick and fix it (or re-confirm it).
 
@@ -174,6 +178,25 @@ In the project's `.claude/settings.json`:
 ```
 
 `GRAPHBRICK_DB` and `GRAPHBRICK_ROOT` can be used instead of `--db` and `--root`.
+
+## Shelve a branch: keep dropped work findable
+
+Work done on a branch that never got merged is easy to lose: months later nobody remembers which
+branch it was on, or why it stopped. `graphbrick shelve` records it before the branch goes:
+
+```
+graphbrick shelve exp/wall-repair-off --why "We kept repair to fortifications; this one repairs every building." --delete
+```
+
+- tags the branch `archive/<branch>`, so deleting the branch loses nothing (`--delete` removes the
+  local branch; push the tag to share it: `git push origin archive/<branch>`);
+- writes a brick with status `shelved` on the current branch (normally main): why it was not merged,
+  its commits, the files it touched, the bricks written on the branch (they would be lost with it), and
+  how to restore it. A brick written by an AI on a branch is stuck there like the code; this brings its
+  knowledge over.
+
+A shelved brick is found by `search` and `get_context` like any other, flagged `SHELVED, on an
+unmerged branch, not in the code`, so the next similar task starts from what was tried.
 
 ## Share the graph through git
 
@@ -338,6 +361,7 @@ run, before the `CLAUDE.md` block, showed the same savings with the hint and no 
 - `src/graphbrick/commands.py`: `graphbrick export` and `graphbrick check`.
 - `src/graphbrick/globalwall.py`: the global wall and its guard.
 - `src/graphbrick/measure.py`: `graphbrick measure`, session cost from transcripts.
+- `src/graphbrick/branches.py`: unmerged branches for the hook, and `graphbrick shelve`.
 - `evals/`: retrieval and end-to-end evals.
 - `tests/`: pytest tests.
 

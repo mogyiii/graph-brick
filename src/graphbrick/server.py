@@ -273,7 +273,8 @@ def add_brick(
             if the reply has `untracked_sources`, fix those references.
     builds_on: ids of prerequisite bricks. part_of: ids of bricks this is a component of.
     status: built (default) | planned (a milestone or design not built yet; hidden
-            from search and get_context unless asked for).
+            from search and get_context unless asked for) | shelved (work on a branch that
+            was not merged; normally written by `graphbrick shelve`).
     scope: project (default) | global: general knowledge useful in any project (no
            project names, paths or files; sources only URLs). An id "global:x" also
            means the global wall.
@@ -433,6 +434,9 @@ def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] in ("check", "export"):
         from .commands import main as command_main
         sys.exit(command_main(sys.argv[1:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "shelve":
+        from .branches import main as shelve_main
+        sys.exit(shelve_main(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "measure":
         from .measure import main as measure_main
         sys.exit(measure_main(sys.argv[2:]))

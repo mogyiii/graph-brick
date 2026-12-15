@@ -38,7 +38,9 @@ STRUCTURAL = ("builds_on", "part_of")
 BRICK_KINDS = ("concept", "api", "decision", "rule", "howto", "example", "fact", "doc")
 # built: describes what exists. planned: a feature not built yet (milestone, design);
 # hidden from search and get_context unless asked for, so it is never taken as fact.
-STATUSES = ("built", "planned")
+# shelved: work done on a branch that was not merged (graphbrick shelve); found like any
+# brick, so similar work does not start from scratch, but flagged: it is not in the code.
+STATUSES = ("built", "planned", "shelved")
 
 # get_context tuning
 MIN_CONTEXT_CHARS = 400
@@ -868,8 +870,8 @@ class BrickStore:
                 hits.append({"id": r["id"], "title": r["title"], "kind": r["kind"],
                              "snippet": r["snippet"], "covered": covered,
                              "terms": matched(terms, words), "_rank": r["rank"]})
-                if r["status"] == "planned":
-                    hits[-1]["status"] = "planned"
+                if r["status"] != "built":
+                    hits[-1]["status"] = r["status"]
         hits.sort(key=lambda h: (-h["covered"], h["_rank"], h["id"]))
         total = sum(w for w, _ in weights) or 1.0
         for h in hits:
@@ -1033,6 +1035,8 @@ class BrickStore:
                 flags.append("TARGET")
             if r["status"] == "planned":
                 flags.append("PLANNED, not built yet")
+            if r["status"] == "shelved":
+                flags.append("SHELVED, on an unmerged branch, not in the code")
             if bid in users:
                 flags.append("builds on the target")
             if bid in superseded:
