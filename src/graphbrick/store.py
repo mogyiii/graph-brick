@@ -308,6 +308,33 @@ def symbol_lines(text: str, symbol: str) -> str | None:
     return "\n".join(found) if found else None
 
 
+def split_anchor(src: str) -> tuple[str | None, str | None]:
+    """One source reference -> (path, anchor). 'src/a.py:42' -> whole file; 'docs/x.md#intro' ->
+    the 'intro' section; 'src/a.cs#MaxDepth' -> lines naming MaxDepth. URLs -> (None, None):
+    not tracked."""
+    if re.match(r"^[a-z][a-z0-9+.-]*://", src, re.I):
+        return None, None
+    path, _, anchor = src.partition("#")
+    path = re.sub(r":\d+(-\d+)?$", "", path.strip().strip("\"'`"))
+    return path, anchor.strip().strip("\"'`") or None
+
+
+def fingerprint(data: bytes, name: str, anchor: str | None, raw: bool = False) -> tuple[str | None, str]:
+    """(hash, problem) of a file's content, or of its section / symbol named by anchor;
+    problem: '' | 'anchor' (not in the file). Line endings do not count: a git checkout that
+    turns LF into CRLF changes nothing. raw=True hashes a whole file byte for byte, as before
+    HASH_FORMAT 2."""
+    if anchor:
+        text = data.decode("utf-8", "replace")
+        part = md_section(text, anchor) if Path(name).suffix.lower() in MARKDOWN else symbol_lines(text, anchor)
+        if part is None:
+            return None, "anchor"
+        data = part.encode("utf-8")
+    elif not raw:
+        data = data.replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()[:16], ""
+
+
 class BrickError(ValueError):
     """User-facing error (bad id, bad edge, cycle...)."""
 
@@ -388,38 +415,22 @@ class BrickStore:
         return row
 
     def _source_path(self, src: str) -> tuple[Path | None, str | None]:
-        """One source reference -> (local file, anchor). 'src/a.py:42' -> whole file;
-        'docs/x.md#intro' -> the 'intro' section; 'src/a.cs#MaxDepth' -> lines naming MaxDepth.
-        URLs -> (None, None): not tracked."""
-        if re.match(r"^[a-z][a-z0-9+.-]*://", src, re.I):
+        """One source reference -> (local file, anchor); see split_anchor()."""
+        path, anchor = split_anchor(src)
+        if path is None:
             return None, None
-        path, _, anchor = src.partition("#")
-        path = re.sub(r":\d+(-\d+)?$", "", path.strip().strip("\"'`"))
         p = Path(path)
-        if not p.is_absolute():
-            p = self.root / p
-        return p, anchor.strip().strip("\"'`") or None
+        return p if p.is_absolute() else self.root / p, anchor
 
     def _fingerprint(self, src: str, raw: bool = False) -> tuple[str | None, str]:
         """(hash, problem) of one source. hash None = nothing to track;
-        problem: '' | 'missing' (no such file) | 'anchor' (section / symbol not in the file).
-        Line endings do not count: a git checkout that turns LF into CRLF changes nothing.
-        raw=True hashes a whole file byte for byte, as before HASH_FORMAT 2."""
+        problem: '' | 'missing' (no such file) | 'anchor' (section / symbol not in the file)."""
         p, anchor = self._source_path(src)
         if p is None:
             return None, ""
         if not p.is_file():
             return None, "missing"
-        data = p.read_bytes()
-        if anchor:
-            text = data.decode("utf-8", "replace")
-            part = md_section(text, anchor) if p.suffix.lower() in MARKDOWN else symbol_lines(text, anchor)
-            if part is None:
-                return None, "anchor"
-            data = part.encode("utf-8")
-        elif not raw:
-            data = data.replace(b"\r\n", b"\n")
-        return hashlib.sha256(data).hexdigest()[:16], ""
+        return fingerprint(p.read_bytes(), p.name, anchor, raw)
 
     def _hash_source(self, source: str | None) -> str | None:
         """Fingerprints of a brick's sources, ';'-joined in source order ('-' = not tracked)."""

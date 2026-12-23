@@ -456,12 +456,15 @@ def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "shelve":
         from .branches import main as shelve_main
         sys.exit(shelve_main(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "review":
+        from .review import main as review_main
+        sys.exit(review_main(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "measure":
         from .measure import main as measure_main
         sys.exit(measure_main(sys.argv[2:]))
     # Unknown arguments stop the start: ignoring them hid a missing database until the first call.
     ap = argparse.ArgumentParser(prog="graphbrick", allow_abbrev=False, description=(
-        "Run the MCP server (stdio). Other commands: init, check, export, shelve, measure."))
+        "Run the MCP server (stdio). Other commands: init, check, review, export, shelve, measure."))
     ap.add_argument("--db", help="path of the SQLite file (default: GRAPHBRICK_DB, then ./graphbrick.db)")
     ap.add_argument("--root", help="folder that relative source paths are resolved against "
                                    "(default: GRAPHBRICK_ROOT, then the folder of the database)")

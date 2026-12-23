@@ -200,6 +200,65 @@ graphbrick shelve exp/wall-repair-off --why "We kept repair to fortifications; t
 A shelved brick is found by `search` and `get_context` like any other, flagged `SHELVED, on an
 unmerged branch, not in the code`, so the next similar task starts from what was tried.
 
+## Review a pull / merge request
+
+`graphbrick review` lists the bricks a change makes outdated, at the moment it happens: their source
+changed between the base branch and HEAD, but the brick did not follow.
+
+```
+graphbrick review                          # HEAD against the main branch
+graphbrick review --base origin/develop --format markdown
+```
+
+- Only what this change did is listed. Bricks that were outdated before are counted, not blamed on
+  it; bricks updated in the same change count as done.
+- Sources with an anchor (`docs/x.md#heading`, `src/a.cs#MaxDepth`) count only if that section or
+  symbol changed. A moved file is named with its new path.
+- It reads git objects only: no database, no checkout of the base. Uncommitted changes do not count.
+- Exit code 0; with `--strict` 1 if a brick needs a look; 2 if git fails (e.g. a shallow clone).
+
+It needs the brick files in git ([Share the graph through git](#share-the-graph-through-git)).
+
+GitHub Actions, `.github/workflows/graphbrick.yml`: one comment on the pull request, updated on each
+push (on a pull request from a fork the token is read-only, so there it only fills the job summary):
+
+```yaml
+name: graphbrick
+on: pull_request
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+      - run: |
+          uvx --from git+https://github.com/mogyiii/graph-brick graphbrick review --format markdown > review.md
+          cat review.md >> "$GITHUB_STEP_SUMMARY"
+      - if: github.event.pull_request.head.repo.full_name == github.repository
+        run: gh pr comment ${{ github.event.pull_request.number }} --body-file review.md --edit-last --create-if-none
+        env:
+          GH_TOKEN: ${{ github.token }}
+```
+
+GitLab CI: the job shows a warning on the merge request, the list is in its log. No token needed:
+
+```yaml
+graphbrick:
+  image: ghcr.io/astral-sh/uv:python3.12-bookworm
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  variables:
+    GIT_DEPTH: 0
+  script:
+    - uvx --from git+https://github.com/mogyiii/graph-brick graphbrick review --strict
+  allow_failure: true
+```
+
 ## Share the graph through git
 
 When several people (or branches) work on a project, the graph lives in git as plain files,
