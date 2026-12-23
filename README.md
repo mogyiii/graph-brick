@@ -121,7 +121,9 @@ claude mcp add graphbrick -e GRAPHBRICK_DB=.graphbrick/graphbrick.db -- uv --dir
 ```
 
 A relative `GRAPHBRICK_DB` is resolved from the folder the server starts in. `source` paths are
-resolved from the database's folder; override that with `GRAPHBRICK_ROOT`.
+resolved from the database's folder; override that with `GRAPHBRICK_ROOT`. If your client
+cannot set environment variables, pass `--db` and `--root` after `graphbrick` instead (use
+absolute paths); they override the variables.
 
 Claude does not reach for MCP tools on its own when it can read files instead. Add this block
 to the project's `CLAUDE.md` (`graphbrick init` adds the same one):

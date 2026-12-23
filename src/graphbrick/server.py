@@ -1,6 +1,6 @@
 """MCP server exposing a BrickStore.
 
-Config (environment variables):
+Config (environment variables; --db and --root override the first two):
   GRAPHBRICK_DB    path of the SQLite file   (default: ./graphbrick.db)
   GRAPHBRICK_ROOT  folder that relative `source` paths are resolved against
                    (default: the folder of the database file)
@@ -10,9 +10,11 @@ Config (environment variables):
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -77,10 +79,16 @@ GLOBAL_SHARE = 0.35  # of get_context's budget kept for the global wall when it 
 def store() -> BrickStore:
     global _store
     if _store is None:
-        db = Path(os.environ.get("GRAPHBRICK_DB", "graphbrick.db")).expanduser().resolve()
-        db.parent.mkdir(parents=True, exist_ok=True)
+        db = Path(os.environ.get("GRAPHBRICK_DB") or "graphbrick.db").expanduser().resolve()
         root = os.environ.get("GRAPHBRICK_ROOT") or db.parent
-        _store = BrickStore(db, root=root)
+        try:
+            db.parent.mkdir(parents=True, exist_ok=True)
+            _store = BrickStore(db, root=root)
+        except (OSError, sqlite3.Error) as e:
+            hint = "" if os.environ.get("GRAPHBRICK_DB") else (
+                " No database was configured, so the folder the server started in was used:"
+                " start it with --db <file> --root <project folder>, or set GRAPHBRICK_DB and GRAPHBRICK_ROOT.")
+            raise BrickError(f"Cannot open the database {db}: {e}.{hint}") from e
     try:
         _store.sync()  # pick up brick files changed by a git pull since the last call
     except OSError:
@@ -104,6 +112,8 @@ def global_store() -> BrickStore | None:
 
 def _route(brick_id: str) -> tuple[BrickStore, str]:
     """'global:x' -> (global wall, 'x'); anything else -> (project, id)."""
+    if brick_id is None:
+        raise BrickError("brick_id is required (got None).")
     if brick_id.startswith(globalwall.PREFIX):
         g = global_store()
         if g is None:
@@ -154,6 +164,8 @@ def _context(topic: str, depth: int, max_chars: int, include_related: bool, incl
     """Project context first; the global wall gets the rest of the budget when it matches well."""
     p = store()
     g = global_store()
+    if topic is None:
+        raise BrickError("topic is required (got None).")
     if topic.startswith(globalwall.PREFIX):
         if g is None:
             raise BrickError("There is no global wall on this machine (graphbrick init --global).")
@@ -183,6 +195,8 @@ def _context(topic: str, depth: int, max_chars: int, include_related: bool, incl
 
 
 def _search(query: str, limit: int, include_planned: bool) -> list[dict]:
+    if query is None:
+        raise BrickError("query is required (got None).")
     hits = [dict(h, wall="project") for h in store().search(query, limit=limit, include_planned=include_planned)]
     g = global_store()
     if g is not None:
@@ -204,13 +218,18 @@ def _safe(fn, *args, **kwargs) -> str:
     """Run a store call for the tool that called this; turn errors into text; log the call."""
     caller = sys._getframe(1)
     tool, tool_args = caller.f_code.co_name, dict(caller.f_locals)
-    st = store()
+    try:
+        st = store()
+    except BrickError as e:  # nowhere to log it either
+        return f"Error: {e}"
     st.last_ids = None
     try:
         result = fn(*args, **kwargs)
         text = result if isinstance(result, str) else _ok(result)
     except BrickError as e:
         text = f"Error: {e}"
+    except sqlite3.Error as e:  # e.g. locked by another process; the SDK would hide the reason
+        text = f"Error: database error: {e} (project database: {st.db_path})."
     if _logging_on() and tool != "usage_stats":
         try:
             st.log_usage(tool, tool_args, text, st.last_ids)
@@ -362,7 +381,7 @@ def list_bricks(kind: str | None = None, tag: str | None = None, limit: int = 50
 @mcp.tool()
 def check_stale() -> str:
     """List bricks whose source file changed or disappeared since the brick was written."""
-    return _safe(store().check_stale)
+    return _safe(lambda: store().check_stale())
 
 
 @mcp.tool()
@@ -424,7 +443,7 @@ def usage_stats(days: int | None = None) -> str:
 
     days: only the last N days (default: everything logged).
     """
-    return _safe(store().usage_stats, days=days)
+    return _safe(lambda: store().usage_stats(days=days))
 
 
 def main() -> None:
@@ -440,6 +459,17 @@ def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "measure":
         from .measure import main as measure_main
         sys.exit(measure_main(sys.argv[2:]))
+    # Unknown arguments stop the start: ignoring them hid a missing database until the first call.
+    ap = argparse.ArgumentParser(prog="graphbrick", allow_abbrev=False, description=(
+        "Run the MCP server (stdio). Other commands: init, check, export, shelve, measure."))
+    ap.add_argument("--db", help="path of the SQLite file (default: GRAPHBRICK_DB, then ./graphbrick.db)")
+    ap.add_argument("--root", help="folder that relative source paths are resolved against "
+                                   "(default: GRAPHBRICK_ROOT, then the folder of the database)")
+    a = ap.parse_args()
+    if a.db:
+        os.environ["GRAPHBRICK_DB"] = a.db
+    if a.root:
+        os.environ["GRAPHBRICK_ROOT"] = a.root
     mcp.run()
 
 
