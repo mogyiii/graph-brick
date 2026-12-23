@@ -25,3 +25,7 @@ packages = ["src/graphbrick"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+# uvx --from <this folder> runs a cached build; rebuild it when the code changes, too.
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.py" }]
