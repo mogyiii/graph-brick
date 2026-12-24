@@ -259,6 +259,30 @@ graphbrick:
   allow_failure: true
 ```
 
+## Audit: are the bricks still right?
+
+`check` and `review` notice when a source changes. They cannot notice a brick that was wrong from the
+start, or was only half corrected: its source never moves again. `graphbrick audit` picks the bricks
+nobody has checked for the longest time and prints them with instructions for an AI to compare them
+with the code.
+
+```
+graphbrick audit                       # 10 bricks and how to check them
+graphbrick audit --kind rule --count 5 # rules: these also turn up code that breaks them
+graphbrick audit --list                # only the ids and when each was last checked
+graphbrick audit --done id1 id2        # these were right: take others next time
+```
+
+In a Claude Code session, ask: "run `graphbrick audit` and follow what it prints". The report lists
+problems in the code, wrong bricks and right ones; nothing is changed until you agree.
+
+- The command itself calls no AI and changes no brick.
+- "Last checked" is the last commit of the brick file, or a later `--done`. Bricks with the same date
+  are drawn at random. The `--done` records are in the local database, so they are not shared through
+  git, and are lost if the database is deleted.
+- Outdated bricks are left out, `graphbrick check` lists them; so are planned and shelved ones.
+- An AI does the checking, so a finding is a claim to verify, and "right" is not a proof.
+
 ## Share the graph through git
 
 When several people (or branches) work on a project, the graph lives in git as plain files,
@@ -423,6 +447,7 @@ run, before the `CLAUDE.md` block, showed the same savings with the hint and no 
 - `src/graphbrick/globalwall.py`: the global wall and its guard.
 - `src/graphbrick/measure.py`: `graphbrick measure`, session cost from transcripts.
 - `src/graphbrick/branches.py`: unmerged branches for the hook, and `graphbrick shelve`.
+- `src/graphbrick/audit.py`: `graphbrick audit`, bricks to compare with the code.
 - `evals/`: retrieval and end-to-end evals.
 - `tests/`: pytest tests.
 
