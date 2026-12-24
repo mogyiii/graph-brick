@@ -1,0 +1,4 @@
+# local index and usage log; the bricks/ folder is the graph
+*.db
+*.db-wal
+*.db-shm
