@@ -9,7 +9,7 @@ behaviour. This hook lists them too, so Claude re-checks them against the source
 or re-confirms them while it works.
 
 Register as a SessionStart hook:
-  uv --directory /path/to/graphbrick run graphbrick-stale --db .graphbrick/graphbrick.db --root .
+  uv --directory /path/to/graphbrick run --no-sync python -m graphbrick.hooks --db .graphbrick/graphbrick.db --root .
 
 It never blocks a session: on any error it prints nothing and exits 0.
 """

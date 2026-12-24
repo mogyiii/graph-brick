@@ -26,7 +26,7 @@ def test_init_sets_up_everything_once(tmp_path):
     mcp = json.loads((tmp_path / ".mcp.json").read_text())["mcpServers"]["graphbrick"]
     assert mcp["env"]["GRAPHBRICK_DB"] == db.resolve().as_posix()
     assert mcp["env"]["GRAPHBRICK_ROOT"] == tmp_path.resolve().as_posix()
-    assert mcp["args"][-1] == "graphbrick"
+    assert mcp["args"][-1] == "graphbrick.server"
 
     md = (tmp_path / "CLAUDE.md").read_bytes().decode()
     assert md.startswith("# Proj\r\n\r\nSome rules.\r\n\r\n## Project knowledge: graphbrick first\r\n")
@@ -36,7 +36,7 @@ def test_init_sets_up_everything_once(tmp_path):
     assert data["permissions"] == {"allow": ["Read"]}
     cmds = [h["command"] for g in data["hooks"]["SessionStart"] for h in g["hooks"]]
     assert cmds[0] == "echo hi"
-    assert "graphbrick-stale" in cmds[1] and db.resolve().as_posix() in cmds[1]
+    assert " run --no-sync python -m graphbrick.hooks --db " in cmds[1] and db.resolve().as_posix() in cmds[1]
 
     before = {p: p.read_bytes() for p in [tmp_path / "CLAUDE.md", settings, tmp_path / ".mcp.json"]}
     again = gi.init_project(tmp_path, mcp="project")
@@ -73,7 +73,7 @@ def test_init_local_uses_claude_cli(tmp_path, monkeypatch):
     add = calls[1]
     assert add[:6] == ["/bin/claude", "mcp", "add", "-s", "local", "graphbrick"]
     assert f"GRAPHBRICK_ROOT={tmp_path.resolve().as_posix()}" in add
-    assert add[add.index("--") + 1:][-1] == "graphbrick"
+    assert add[add.index("--") + 1:][-1] == "graphbrick.server"
 
     def registered(cmd, cwd):
         return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -84,3 +84,23 @@ def test_init_local_without_cli_prints_command(tmp_path, monkeypatch):
     monkeypatch.setattr(gi.shutil, "which", lambda name: None)
     line = gi.init_mcp(tmp_path, tmp_path / "g.db", "local")
     assert "NOT set" in line and "claude mcp add -s local graphbrick" in line
+
+
+def test_init_updates_a_hook_that_reinstalls_on_every_start(tmp_path):
+    from graphbrick.init import init_hook
+    path = tmp_path / ".claude" / "settings.json"
+    path.parent.mkdir()
+    old = "uv --directory D:/g run graphbrick-stale --db D:/x/g.db --root D:/x --no-catalog"
+    path.write_text(json.dumps({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": old}]}]}}))
+    assert "updated" in init_hook(tmp_path, tmp_path / "g.db")
+    hooks = json.loads(path.read_text())["hooks"]["SessionStart"]
+    assert [h["command"] for g in hooks for h in g["hooks"]] == [
+        "uv --directory D:/g run --no-sync python -m graphbrick.hooks --db D:/x/g.db --root D:/x --no-catalog"]
+    assert "already" in init_hook(tmp_path, tmp_path / "g.db")
+
+
+def test_the_launched_modules_can_run():
+    import importlib
+    from graphbrick.init import MODULES
+    for module in MODULES.values():
+        assert callable(importlib.import_module(module).main)

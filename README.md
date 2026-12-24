@@ -115,7 +115,13 @@ It does the four steps below, and skips each one that is already done, so it is 
 | Graph | creates `.graphbrick/bricks/` (the graph, one file per brick, for git) and the local index `.graphbrick/graphbrick.db`, kept out of git by `.graphbrick/.gitignore`. See [Share the graph through git](#share-the-graph-through-git) |
 | MCP server | `claude mcp add -s local graphbrick ...` with absolute paths (only you, only this folder). `--mcp project` writes the project's `.mcp.json` instead (shared with everyone who clones it); `--mcp none` skips this step |
 | `CLAUDE.md` | appends the "graphbrick first" block (creates the file if there is none) |
-| SessionStart hook | adds `graphbrick-stale` to `.claude/settings.json`, keeping the settings already there |
+| SessionStart hook | adds `graphbrick-stale` (the module `graphbrick.hooks`) to `.claude/settings.json`, keeping the settings already there |
+
+The server and the hook start with `--no-sync`: a plain `uv run` reinstalls graphbrick after every code
+change, and on Windows that fails while a server is still running, so nothing would start. After an
+update that changes the dependencies, run `uv sync` in the graphbrick folder. Running `init` again
+updates a hook from before 2026-12-25; for the server, first run `claude mcp remove -s local graphbrick`
+in the project.
 
 Restart Claude Code in the project afterwards, and commit `.graphbrick/bricks/`. `--db` picks
 another database path.
@@ -125,7 +131,7 @@ another database path.
 One database per project (run this in the project folder; adjust the graphbrick path):
 
 ```powershell
-claude mcp add graphbrick -e GRAPHBRICK_DB=.graphbrick/graphbrick.db -- uv --directory D:/Projects/graphbrick run graphbrick
+claude mcp add graphbrick -e GRAPHBRICK_DB=.graphbrick/graphbrick.db -- uv --directory D:/Projects/graphbrick run --no-sync python -m graphbrick.server
 ```
 
 A relative `GRAPHBRICK_DB` is resolved from the folder the server starts in. `source` paths are
@@ -177,7 +183,7 @@ In the project's `.claude/settings.json`:
         "hooks": [
           {
             "type": "command",
-            "command": "uv --directory D:/Projects/graphbrick run graphbrick-stale --db D:/Projects/my-project/.graphbrick/graphbrick.db --root D:/Projects/my-project",
+            "command": "uv --directory D:/Projects/graphbrick run --no-sync python -m graphbrick.hooks --db D:/Projects/my-project/.graphbrick/graphbrick.db --root D:/Projects/my-project",
             "timeout": 30
           }
         ]
@@ -359,7 +365,7 @@ private git repo) and a local index.
   "mcpServers": {
     "graphbrick": {
       "command": "uv",
-      "args": ["--directory", "D:/Projects/graphbrick", "run", "graphbrick"],
+      "args": ["--directory", "D:/Projects/graphbrick", "run", "--no-sync", "python", "-m", "graphbrick.server"],
       "env": {
         "GRAPHBRICK_DB": "D:/Projects/my-project/.graphbrick/graphbrick.db",
         "GRAPHBRICK_ROOT": "D:/Projects/my-project"
@@ -372,7 +378,7 @@ private git repo) and a local index.
 ## Try it with MCP Inspector
 
 ```powershell
-npx @modelcontextprotocol/inspector uv --directory D:/Projects/graphbrick run graphbrick
+npx @modelcontextprotocol/inspector uv --directory D:/Projects/graphbrick run --no-sync python -m graphbrick.server
 ```
 
 ## Does it help? Measure sessions

@@ -27,6 +27,8 @@ from . import globalwall
 from .store import BrickStore
 
 SERVER_NAME = "graphbrick"
+MODULES = {"graphbrick": "graphbrick.server", "graphbrick-stale": "graphbrick.hooks"}
+OLD_HOOK = "run graphbrick-stale "  # before 2026-12-25, see launcher()
 CLAUDE_MD_MARKER = "graphbrick first"
 CLAUDE_MD_BLOCK = """## Project knowledge: graphbrick first
 
@@ -41,10 +43,14 @@ def _run(cmd: list[str], cwd: Path) -> "subprocess.CompletedProcess[str]":
 
 
 def launcher(program: str) -> list[str]:
-    """The command that starts one of graphbrick's programs from any folder."""
+    """The command that starts one of graphbrick's programs from any folder.
+
+    From a checkout: the module, without syncing. A plain `uv run` reinstalls the package after
+    every code change, and on Windows that fails while a server still runs from the .exe it has
+    to replace: no hook and no server would start in any project."""
     repo = Path(__file__).resolve().parents[2]
     if (repo / "pyproject.toml").is_file():  # running from a checkout
-        return ["uv", "--directory", repo.as_posix(), "run", program]
+        return ["uv", "--directory", repo.as_posix(), "run", "--no-sync", "python", "-m", MODULES[program]]
     found = shutil.which(program)
     return [Path(found).as_posix() if found else program]
 
@@ -134,7 +140,12 @@ def init_hook(project: Path, db: Path) -> str:
     groups = data.setdefault("hooks", {}).setdefault("SessionStart", [])
     for g in groups:
         for h in g.get("hooks", []):
-            if "graphbrick-stale" in str(h.get("command", "")):
+            old = str(h.get("command", ""))
+            if OLD_HOOK in old and "graphbrick.hooks" in command:
+                h["command"] = old.replace(OLD_HOOK, "run --no-sync python -m graphbrick.hooks ")
+                _write_json(path, data)
+                return f"SessionStart hook: updated in {path} (starts without reinstalling)"
+            if "graphbrick-stale" in old or "graphbrick.hooks" in old:
                 return f"SessionStart hook: already in {path}"
     groups.append({"hooks": [{"type": "command", "command": command, "timeout": 30}]})
     _write_json(path, data)
