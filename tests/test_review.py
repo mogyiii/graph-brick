@@ -153,3 +153,14 @@ def test_nothing_affected(repo, capsys):
     assert main(["--root", str(repo), "--strict"]) == 0
     assert "OK: this change leaves no brick outdated." in capsys.readouterr().out
     assert "leaves no brick outdated" in as_markdown(review(repo, "main"))
+
+
+def test_a_change_inside_a_function_counts(repo):
+    _write(repo, "src/body.cs", "int F()\n{\n    return 1;\n}\nint G()\n{\n    return 1;\n}\n")
+    _brick(repo, "F", "body-f", "src/body.cs#F")
+    _brick(repo, "G", "body-g", "src/body.cs#G")
+    _commit(repo)
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    _write(repo, "src/body.cs", "int F()\n{\n    return 2;\n}\nint G()\n{\n    return 1;\n}\n")
+    _commit(repo)
+    assert [a["id"] for a in review(repo, base)["affected"]] == ["body-f"]

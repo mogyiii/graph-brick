@@ -20,7 +20,7 @@ from pathlib import Path
 
 from .branches import BRICKS_PATH, GitError, git, main_branch
 from .files import BrickFileError, parse
-from .store import EDGE_TYPES, UNTRACKED, fingerprint, split_anchor, split_sources
+from .store import EDGE_TYPES, UNTRACKED, is_current, split_anchor, split_sources
 
 
 class Tree:
@@ -146,10 +146,11 @@ def review(root: Path, base: str, head: str = "HEAD") -> dict:
                 return None, None  # outside the project: not in git
         return posixpath.normpath(prefix + path.replace("\\", "/")), anchor
 
-    def state(tree: Tree, path: str, anchor: str | None) -> tuple[str | None, str]:
+    def state(tree: Tree, path: str, anchor: str | None, recorded: str) -> tuple[bool, str]:
+        """(does the recorded fingerprint match the file in this tree, problem)."""
         name = tree.find(path)
         data = tree.read(name) if name else None
-        return (None, "missing") if data is None else fingerprint(data, name, anchor)
+        return (False, "missing") if data is None else is_current(recorded, data, name, anchor)
 
     todo = []  # (id, source, path, anchor, recorded hash): what this change may have touched
     touched = set()  # bricks with a source in a changed file
@@ -170,10 +171,10 @@ def review(root: Path, base: str, head: str = "HEAD") -> dict:
     affected: dict[str, list[dict]] = {}
     already = set()
     for bid, src, path, anchor, recorded in todo:
-        now, problem = state(new, path, anchor)
-        if now == recorded:
+        current, problem = state(new, path, anchor, recorded)
+        if current:
             continue
-        if _recorded(before.get(bid)).get(src) == recorded and state(old, path, anchor)[0] != recorded:
+        if _recorded(before.get(bid)).get(src) == recorded and not state(old, path, anchor, recorded)[0]:
             already.add(bid)
             continue
         if problem == "missing":

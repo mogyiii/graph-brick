@@ -54,7 +54,7 @@ fingerprint of each local one:
 |---|---|
 | `src/auth.py`, `src/auth.py:40` | the whole file |
 | `docs/rules.md#combat` | one Markdown section: its heading up to the next heading of the same level. The anchor may be the start of the heading (`#v20-addendum` for "v2.0 Addendum (2026-11-18) — …") |
-| `src/sim.cs#MaxDepth` | the lines of a code file that name the symbol |
+| `src/sim.cs#MaxDepth` | the lines of a code file that name the symbol and its whole definition: a function's body, a property, a constant's value, an enum. Of a class only the naming lines; cite the file for a whole class |
 | `https://…` | not tracked |
 | a folder | not tracked: `add_brick` answers with `untracked_sources` (also for a missing file or an anchor that is not in the file), so the writer can fix the reference |
 
@@ -65,7 +65,15 @@ a real project, whole-file hashes flagged 12 and 14 bricks after two rounds of w
 unrelated additions to shared docs; section and symbol sources flagged 2 and 5, all real changes,
 including two rules that had moved to another file and that whole-file hashes missed. Re-saving the
 brick with the same source (`add_brick(id=..., source=...)`) re-fingerprints it and marks it
-verified. A brick replaced by another through a `supersedes` edge is marked `OUTDATED`. Older databases
+verified. A brick replaced by another through a `supersedes` edge is marked `OUTDATED`. A definition is found by brackets and
+indentation, not by a parser (C#, JavaScript, TypeScript, Python, GDScript, Java, Kotlin, Go, Rust,
+C, C++, Swift, PHP, Dart, Scala); where that fails, only the naming lines count.
+
+Bricks saved before 2026-12-25 hold a fingerprint of the naming lines alone. It stays valid, so nothing
+becomes outdated by itself, but it misses changes inside a function. `graphbrick upgrade` replaces it
+where git shows that the definition is the same as when the brick was last committed, and lists the
+others to check (`--dry-run` only reports). An older graphbrick reports the new fingerprints as
+changed, so update every copy, CI included. Older databases
 are migrated on open (section / symbol fingerprints, then line-ending-free ones): a source that was
 up to date gets the new fingerprint, a changed one stays changed.
 
@@ -443,7 +451,8 @@ run, before the `CLAUDE.md` block, showed the same savings with the hint and no 
 - `src/graphbrick/hooks.py`: the `graphbrick-stale` SessionStart hook (catalog and outdated bricks).
 - `src/graphbrick/init.py`: `graphbrick init`, which connects a project.
 - `src/graphbrick/files.py`: the brick file format (one Markdown file per brick, for git).
-- `src/graphbrick/commands.py`: `graphbrick export` and `graphbrick check`.
+- `src/graphbrick/commands.py`: `graphbrick export`, `graphbrick check` and `graphbrick upgrade`.
+- `src/graphbrick/symbols.py`: where a code symbol's definition starts and ends.
 - `src/graphbrick/globalwall.py`: the global wall and its guard.
 - `src/graphbrick/measure.py`: `graphbrick measure`, session cost from transcripts.
 - `src/graphbrick/branches.py`: unmerged branches for the hook, and `graphbrick shelve`.

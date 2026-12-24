@@ -4,7 +4,7 @@ kind: rule
 status: built
 tags: git, hook, workflow, worktree
 source:
-- src/graphbrick/init.py#launcher  [4a3c205c1dcbb447]
+- src/graphbrick/init.py#launcher  [eeecb0975f8fa3af]
 builds_on:
 - graphbrick-overview
 ---

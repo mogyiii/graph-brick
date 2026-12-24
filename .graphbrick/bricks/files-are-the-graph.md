@@ -4,8 +4,8 @@ kind: decision
 status: built
 tags: git, merge, sqlite, storage
 source:
-- src/graphbrick/files.py#render  [bb1992378168a4a7]
-- src/graphbrick/store.py#sync  [c67b269a47da2e52]
+- src/graphbrick/files.py#render  [b2df7958da1e8463]
+- src/graphbrick/store.py#sync  [d4a3af89f8e67e89]
 - README.md#share-the-graph-through-git  [428d39d3a83b741a]
 builds_on:
 - graphbrick-overview

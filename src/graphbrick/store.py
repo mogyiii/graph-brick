@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .files import BrickFileError, parse as parse_brick_file, render as render_brick_file
+from .symbols import symbol_lines, symbol_text
 
 # src --type--> dst
 EDGE_TYPES: dict[str, str] = {
@@ -250,7 +251,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS bricks_fts USING fts5(
 # ---------------------------------------------------------------- sources
 # A brick's `source` holds one or more references, ';'-separated. Each is a URL (not tracked),
 # a file ('src/a.py', 'src/a.py:42': the whole file), a Markdown section ('docs/x.md#heading')
-# or a code symbol ('src/a.cs#MaxDepth': the lines that name it). source_hash keeps one
+# or a code symbol ('src/a.cs#MaxDepth': its definition and the lines that name it). source_hash keeps one
 # fingerprint per reference, in the same order.
 MARKDOWN = {".md", ".markdown"}
 UNTRACKED = "-"
@@ -301,16 +302,9 @@ def md_section(text: str, anchor: str) -> str | None:
     return "\n".join(lines[start:end])
 
 
-def symbol_lines(text: str, symbol: str) -> str | None:
-    """The lines that name symbol (as a whole word), stripped. None if there are none."""
-    pat = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(symbol) + r"(?![A-Za-z0-9_])")
-    found = [line.strip() for line in text.splitlines() if pat.search(line)]
-    return "\n".join(found) if found else None
-
-
 def split_anchor(src: str) -> tuple[str | None, str | None]:
     """One source reference -> (path, anchor). 'src/a.py:42' -> whole file; 'docs/x.md#intro' ->
-    the 'intro' section; 'src/a.cs#MaxDepth' -> lines naming MaxDepth. URLs -> (None, None):
+    the 'intro' section; 'src/a.cs#MaxDepth' -> the symbol MaxDepth. URLs -> (None, None):
     not tracked."""
     if re.match(r"^[a-z][a-z0-9+.-]*://", src, re.I):
         return None, None
@@ -319,20 +313,41 @@ def split_anchor(src: str) -> tuple[str | None, str | None]:
     return path, anchor.strip().strip("\"'`") or None
 
 
-def fingerprint(data: bytes, name: str, anchor: str | None, raw: bool = False) -> tuple[str | None, str]:
+def fingerprint(data: bytes, name: str, anchor: str | None, raw: bool = False,
+                lines_only: bool = False) -> tuple[str | None, str]:
     """(hash, problem) of a file's content, or of its section / symbol named by anchor;
     problem: '' | 'anchor' (not in the file). Line endings do not count: a git checkout that
     turns LF into CRLF changes nothing. raw=True hashes a whole file byte for byte, as before
-    HASH_FORMAT 2."""
+    HASH_FORMAT 2. lines_only=True: a symbol as before 2026-12-25, without its definition's body."""
     if anchor:
         text = data.decode("utf-8", "replace")
-        part = md_section(text, anchor) if Path(name).suffix.lower() in MARKDOWN else symbol_lines(text, anchor)
+        suffix = Path(name).suffix.lower()
+        part = (md_section(text, anchor) if suffix in MARKDOWN
+                else symbol_lines(text, anchor) if lines_only else symbol_text(text, anchor, suffix))
         if part is None:
             return None, "anchor"
         data = part.encode("utf-8")
     elif not raw:
         data = data.replace(b"\r\n", b"\n")
     return hashlib.sha256(data).hexdigest()[:16], ""
+
+
+def is_current(recorded: str, data: bytes, name: str, anchor: str | None) -> tuple[bool, str]:
+    """(does the recorded fingerprint still match, problem). A symbol fingerprint from before
+    definitions were covered counts as long as the lines naming the symbol are the same: such a
+    brick is not outdated just because graphbrick now looks at more."""
+    now, problem = fingerprint(data, name, anchor)
+    if now is None or now == recorded:
+        return now is not None, problem
+    return is_lines_only(recorded, data, name, anchor), ""
+
+
+def is_lines_only(recorded: str, data: bytes, name: str, anchor: str | None) -> bool:
+    """Is this an up-to-date symbol fingerprint of the old kind, blind to the body?"""
+    if not anchor or Path(name).suffix.lower() in MARKDOWN:
+        return False
+    return (fingerprint(data, name, anchor, lines_only=True)[0] == recorded
+            != fingerprint(data, name, anchor)[0])
 
 
 class BrickError(ValueError):
@@ -1203,14 +1218,43 @@ class BrickStore:
         for src, old in zip(srcs, olds):
             if old == UNTRACKED:
                 continue
-            new, problem = self._fingerprint(src)
-            if problem == "missing":
+            p, anchor = self._source_path(src)
+            if p is None:
+                continue
+            if not p.is_file():
                 out.append((src, "source file missing"))
-            elif problem == "anchor":
+                continue
+            current, problem = is_current(old, p.read_bytes(), p.name, anchor)
+            if problem == "anchor":
                 out.append((src, "section / symbol not found"))
-            elif new != old:
-                out.append((src, "section changed" if self._source_path(src)[1] else "source file changed"))
+            elif not current:
+                out.append((src, "section changed" if anchor else "source file changed"))
         return out
+
+    def lines_only_symbols(self) -> list[tuple[str, str]]:
+        """(brick id, source) of the up-to-date symbol fingerprints from before definitions were
+        covered: a change inside such a function goes unnoticed until it gets the new kind."""
+        out = []
+        for r in self.conn.execute("SELECT id, source, source_hash FROM bricks"
+                                   " WHERE source_hash IS NOT NULL ORDER BY id").fetchall():
+            srcs, olds = split_sources(r["source"]), r["source_hash"].split(";")
+            for src, old in zip(srcs, olds) if len(srcs) == len(olds) else ():
+                p, anchor = self._source_path(src)
+                if p is not None and anchor and p.is_file() and is_lines_only(old, p.read_bytes(), p.name, anchor):
+                    out.append((r["id"], src))
+        return out
+
+    def refresh_source(self, brick_id: str, source: str) -> None:
+        """Give one source of a brick the fingerprint of the file as it is now; the brick and
+        its other fingerprints stay as they are."""
+        with self._lock, self.conn:
+            row = self._require(brick_id)
+            srcs, hashes = split_sources(row["source"]), row["source_hash"].split(";")
+            new = self._fingerprint(source)[0]
+            if new and source in srcs:
+                hashes[srcs.index(source)] = new
+                self.conn.execute("UPDATE bricks SET source_hash=? WHERE id=?", (";".join(hashes), brick_id))
+                self._write_file(brick_id)
 
     def _is_stale(self, row: sqlite3.Row) -> bool:
         return bool(self._stale_reasons(row))

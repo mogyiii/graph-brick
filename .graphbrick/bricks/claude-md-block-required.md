@@ -4,7 +4,7 @@ kind: fact
 status: built
 tags: adoption, claude-md, eval, init
 source:
-- src/graphbrick/init.py#CLAUDE_MD_BLOCK  [2aec785e2ff39ce3]
+- src/graphbrick/init.py#CLAUDE_MD_BLOCK  [4485bdf571f6c0db]
 - README.md#evals  [854997462ffcb3d5]
 builds_on:
 - graphbrick-overview

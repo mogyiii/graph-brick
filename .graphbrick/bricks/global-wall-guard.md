@@ -4,8 +4,8 @@ kind: decision
 status: built
 tags: global, guard, privacy
 source:
-- src/graphbrick/globalwall.py#leaks  [399425c727920d33]
-- src/graphbrick/globalwall.py#register  [314fb18a46a4ad64]
+- src/graphbrick/globalwall.py#leaks  [a0f2b06bea28959a]
+- src/graphbrick/globalwall.py#register  [e603090ea7bc064b]
 builds_on:
 - graphbrick-overview
 ---
