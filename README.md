@@ -418,7 +418,7 @@ uv run python evals/retrieval.py --db path/to/graphbrick.db --questions question
 
 The questions file is a JSON list. Each question has an `id`, the `question`, the `relevant` brick
 ids that hold the answer, `in_graph: false` for a question the graph does not cover, an `expected`
-answer (used by the end-to-end judge) and optionally a `query`: the keywords an LLM would send. It reports hit@1, recall@5, full-text coverage, and how many questions got the weak-match
+answer (used by the end-to-end judge), optionally a `group` name for the end-to-end report and optionally a `query`: the keywords an LLM would send. It reports hit@1, recall@5, full-text coverage, and how many questions got the weak-match
 warning.
 
 **End to end** (`claude -p`, costs usage): does Claude answer project questions better or cheaper
@@ -426,29 +426,41 @@ with graphbrick? It runs every question with graphbrick, with graphbrick plus a 
 first" hint, and with file tools only; then a blind judge grades the answers.
 
 ```powershell
-uv run python evals/agent.py run --project path/to/project --db graph-copy.db --questions questions.json --out runs.jsonl
+uv run python evals/agent.py run --project path/to/project --baseline-project path/to/copy-without-graph --db graph-copy.db --questions questions.json --out runs.jsonl
 uv run python evals/agent.py judge --questions questions.json --runs runs.jsonl --out verdicts.json
 uv run python evals/agent.py report --questions questions.json --runs runs.jsonl --verdicts verdicts.json
 ```
 
-Write tools are disallowed during the run; pass a copy of the graph anyway.
+Write tools are disallowed during the run; pass a copy of the graph anyway. `--baseline-project` is a
+copy of the project without `.graphbrick/`, the SessionStart hook and the `CLAUDE.md` block; without
+it the files-only runs can find the bricks with a plain file search. In the questions file set
+`in_graph: false` only where the project documents no answer at all: there "not documented" is the
+right answer.
 
-Latest result, on a game project's graph (88 bricks; 20 questions, of which 16 are answerable from
-the graph and 4 are not; Claude Sonnet; 2026-12):
+Latest result, on a game project's graph (128 bricks; 60 questions, one run each; Claude Sonnet 5,
+graded blind by Claude Opus, disputed answers checked by hand in the code; 2026-12-25):
 
-| In-graph questions (16) | Files only | graphbrick (`CLAUDE.md` block) | graphbrick + hint |
-|---|---|---|---|
-| Correct / partial | 13 / 3 | **16 / 0** | 14 / 2 |
-| Cost per question | $0.214 | **$0.168** | $0.170 |
-| Turns | 6.9 | **3.9** | 3.8 |
-| Time | 34 s | **22 s** | 21 s |
-| Output tokens | 1803 | **713** | 692 |
-| Used the graph | – | 16/16 | 16/16 |
+| graphbrick vs files only | Right answers | Cost | Turns | Time | Output tokens |
+|---|---|---|---|---|---|
+| Answer is in the graph (47) | **45** vs 41 | **-16 %** ($0.197 vs $0.234) | -38 % | -29 % | -57 % |
+| Answer is only in code or docs (7) | 7 vs 7 | **+21 %** ($0.265 vs $0.219) | +59 % | +36 % | +25 % |
+| Documented nowhere (6) | 6 vs 6 | -11 % ($0.218 vs $0.245) | -30 % | -22 % | -52 % |
+| All (60) | **58** vs 54 | **-11 %** ($0.207 vs $0.233) | -27 % | -22 % | -49 % |
 
-The "hint" condition adds a system-prompt line telling Claude to use the graph first; with the
-`CLAUDE.md` block already in place it adds nothing. On the 4 questions the project does not document,
-all three conditions said so on every one, at about the same cost. An earlier
-run, before the `CLAUDE.md` block, showed the same savings with the hint and no graph use without it.
+How to read it:
+
+- Most questions were written from the graph, so the "all" row flatters graphbrick. What you save
+  depends on how often your questions hit the graph; a miss costs extra, because the graph is asked
+  first and the files are read anyway.
+- 95 % intervals for cost (bootstrap over questions): -23 to -8 % for the 47 in-graph questions,
+  -24 to +3 % for the 6 undocumented ones. Four more right answers can partly be chance.
+- The one plainly wrong answer with the graph came from an imprecise brick, where reading the code
+  gave the right number. A wrong brick is worse than a missing one: keep `graphbrick check` and
+  `graphbrick audit` in use.
+- An earlier run (88 bricks) saved 22 % on 16 in-graph questions; the same 16 now save 21 %. It
+  also showed that without the `CLAUDE.md` block Claude does not use the graph on its own.
+- These are questions, not coding tasks: three coding tasks run with and without the graph showed
+  no saving (2026-12-15).
 
 ## Layout
 
