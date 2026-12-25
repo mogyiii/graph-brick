@@ -20,7 +20,7 @@ from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 
-from . import globalwall
+from . import globalwall, signpost
 from .store import (BRICK_KINDS, EDGE_TYPES, MIN_CONTEXT_CHARS, STATUSES, WEAK_MATCH, BrickError,
                     BrickStore, norm_source, split_sources)
 
@@ -50,8 +50,10 @@ How to use it well:
   search(include_planned=true) first. If add_brick answers with `similar`,
   check those bricks and merge into one.
 - If get_context starts with WEAK MATCH, the graph probably does not hold the
-  answer: try other keywords once, then say it is not documented; do not
-  answer from loosely related bricks.
+  answer; do not answer from loosely related bricks. get_context ends with
+  matching lines from the project's files: when the bricks lack the answer, use
+  or open those lines instead of asking the graph again. If they do not hold it
+  either, one more file search is enough before saying it is not documented.
 - If get_context flags a brick as OUTDATED or SOURCE CHANGED, verify it against
   the source and update it.
 - There may also be a GLOBAL wall: knowledge that belongs to no single project
@@ -73,6 +75,7 @@ Statuses: {", ".join(STATUSES)}.
 mcp = MCPServer("graphbrick", instructions=INSTRUCTIONS)
 _store: BrickStore | None = None
 _global: BrickStore | None = None
+_files: signpost.FileIndex | None = None
 GLOBAL_SHARE = 0.35  # of get_context's budget kept for the global wall when it matches well
 
 
@@ -194,6 +197,27 @@ def _context(topic: str, depth: int, max_chars: int, include_related: bool, incl
     return out
 
 
+def _signpost(topic: str) -> str:
+    """File lines for a free-text topic, so that a miss in the graph is already the first file search."""
+    st = store()
+    if (os.environ.get("GRAPHBRICK_SIGNPOST", "1").lower() in ("0", "false", "no", "off") or st.root is None
+            or topic.startswith(globalwall.PREFIX) or st._exists(topic)):
+        return ""
+    global _files
+    if _files is None or _files.root != Path(st.root):
+        _files = signpost.FileIndex(st.root)
+    try:
+        text = signpost.section(_files, topic)
+    except (OSError, sqlite3.Error):  # an extra: it must never cost the answer from the graph
+        return ""
+    return "\n\n" + text if text else ""
+
+
+def _context_with_files(topic: str, *args) -> str:
+    out = _context(topic, *args)
+    return out + _signpost(topic)
+
+
 def _search(query: str, limit: int, include_planned: bool) -> list[dict]:
     if query is None:
         raise BrickError("query is required (got None).")
@@ -241,15 +265,16 @@ def _safe(fn, *args, **kwargs) -> str:
 @mcp.tool()
 def get_context(topic: str, depth: int = 3, max_chars: int = 6000, include_related: bool = True,
                 include_planned: bool = False) -> str:
-    """Get the minimal knowledge needed for a topic, foundations first.
+    """Get the minimal knowledge needed for a topic, foundations first, plus the lines in the
+    project's own files that match it best (path:line), for what the bricks do not cover.
 
     topic: a brick id, or English keywords (the best matching bricks are used as targets).
     depth: how many prerequisite layers to follow down.
-    max_chars: size budget; bricks beyond it are listed by title only.
+    max_chars: size budget of the bricks; those beyond it are listed by title only.
     include_planned: also use planned bricks (features not built yet), e.g. when
                      starting work on a milestone.
     """
-    return _safe(_context, topic, depth, max_chars, include_related, include_planned)
+    return _safe(_context_with_files, topic, depth, max_chars, include_related, include_planned)
 
 
 @mcp.tool()
