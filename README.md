@@ -86,6 +86,11 @@ keeps the AI from taking a plan for existing code. Keep them short (decisions, c
 dependencies) and point `source` at the milestone doc. When the feature is built, rewrite the brick to
 match what was built and set `status="built"`.
 
+**Small local models** tend to get stuck: they send the same query again and again. So an empty
+result says what to try next (English keywords, matching planned bricks, the brick titles), and a
+call repeated within 10 minutes with an unchanged answer starts with `REPEATED CALL`; the answer
+still follows, in case the first one has left the model's context.
+
 **Usage log:** every tool call is written to the `usage_log` table (tool, arguments, answer size,
 bricks served). Turn it off with `GRAPHBRICK_LOG=0`. Read it with `usage_stats`.
 

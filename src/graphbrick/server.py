@@ -16,6 +16,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
@@ -74,6 +75,10 @@ mcp = MCPServer("graphbrick", instructions=INSTRUCTIONS)
 _store: BrickStore | None = None
 _global: BrickStore | None = None
 GLOBAL_SHARE = 0.35  # of get_context's budget kept for the global wall when it matches well
+READ_TOOLS = {"get_context", "search", "get_brick", "overview", "list_bricks", "check_stale", "impact"}
+REPEAT_WINDOW = 600  # seconds in which the same call with the same answer counts as a repeat
+MAX_TITLES_CHARS = 2000  # of brick titles listed when nothing was found
+_recent: dict[tuple[str, str], tuple[float, int, int]] = {}  # call -> (time, hash of the answer, times asked)
 
 
 def store() -> BrickStore:
@@ -180,7 +185,7 @@ def _context(topic: str, depth: int, max_chars: int, include_related: bool, incl
     out = p.get_context(topic, depth=depth, max_chars=budget, include_related=include_related,
                         include_planned=include_planned, warn_weak=not g_strong)
     if not g_strong:
-        return out
+        return _nothing_found(topic, include_planned) if out.startswith("Nothing found") else out
     project_ids = p.last_ids
     if out.startswith("Nothing found"):
         out = f"# Context for: {topic}\nNothing in this project's graph."
@@ -194,7 +199,53 @@ def _context(topic: str, depth: int, max_chars: int, include_related: bool, incl
     return out
 
 
-def _search(query: str, limit: int, include_planned: bool) -> list[dict]:
+def _nothing_found(query: str, include_planned: bool) -> str:
+    """What to do next, instead of an empty answer: small models send the same query again on "[]"."""
+    st = store()
+    bricks = st.list_bricks(limit=100_000)
+    if not bricks:
+        return f"Nothing found for '{query}': this project's graph is empty. Read the code or the docs instead."
+    out = [f"Nothing found for '{query}'. The same query will find nothing again. Search matches words, not "
+           "meaning, and bricks are in English: use other ENGLISH keywords, or read a brick below with "
+           "get_brick(id). If none fits, the graph does not hold the answer: look in the code."]
+    ids = [] if include_planned else [h["id"] for h in st.search(query, limit=5, include_planned=True)]
+    if ids:
+        out.append(f"Planned bricks (not built yet) do match: {', '.join(ids)}. "
+                   "Read them with get_brick, or pass include_planned=true.")
+    used = 0
+    for i, b in enumerate(bricks):
+        line = f"- {b['id']}: {b['title']}" + (f" [{b['status']}]" if b["status"] != "built" else "")
+        if used + len(line) > MAX_TITLES_CHARS:
+            out.append(f"- ... and {len(bricks) - i} more (list_bricks shows them)")
+            break
+        out.append(line)
+        used += len(line) + 1
+    st.last_ids = []  # nothing was served: the log counts this as an empty answer
+    return "\n".join(out)
+
+
+def _repeat_note(tool: str, args: dict, text: str) -> str:
+    """A line for the top of the answer if this very call just gave this very answer, else "".
+
+    The answer itself still follows: the first one may have dropped out of the model's context."""
+    if tool not in READ_TOOLS:
+        return ""
+    now = time.monotonic()
+    for k in [k for k, v in _recent.items() if now - v[0] > REPEAT_WINDOW]:
+        _recent.pop(k, None)
+    plain = {k: v.strip().lower() if isinstance(v, str) else v for k, v in args.items() if not callable(v)}
+    key = (tool, json.dumps(plain, sort_keys=True, default=str))
+    before = _recent.get(key)
+    times = before[2] + 1 if before and before[1] == hash(text) else 1
+    _recent[key] = (now, hash(text), times)
+    if times == 1:
+        return ""
+    return (f"REPEATED CALL: you have now made this {tool} call {times} times, the last one "
+            f"{round(now - before[0])} s ago, and the answer has not changed. Do not send it again: work with the "
+            "answer below, or ask something else.\n\n")
+
+
+def _search(query: str, limit: int, include_planned: bool) -> list[dict] | str:
     if query is None:
         raise BrickError("query is required (got None).")
     hits = [dict(h, wall="project") for h in store().search(query, limit=limit, include_planned=include_planned)]
@@ -203,7 +254,7 @@ def _search(query: str, limit: int, include_planned: bool) -> list[dict]:
         hits += [dict(_prefixed(h), wall="global") for h in g.search(query, limit=limit,
                                                                      include_planned=include_planned)]
         hits.sort(key=lambda h: -h["strength"])
-    return hits[:limit]
+    return hits[:limit] or _nothing_found(query, include_planned)
 
 
 def _ok(data) -> str:
@@ -230,12 +281,13 @@ def _safe(fn, *args, **kwargs) -> str:
         text = f"Error: {e}"
     except sqlite3.Error as e:  # e.g. locked by another process; the SDK would hide the reason
         text = f"Error: database error: {e} (project database: {st.db_path})."
+    note = _repeat_note(tool, tool_args, text)
     if _logging_on() and tool != "usage_stats":
         try:
             st.log_usage(tool, tool_args, text, st.last_ids)
         except Exception:  # the log must never break a tool
             pass
-    return text
+    return note + text
 
 
 @mcp.tool()
