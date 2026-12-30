@@ -9,6 +9,7 @@ from graphbrick import server
 def srv(tmp_path, monkeypatch):
     monkeypatch.setenv("GRAPHBRICK_DB", str(tmp_path / "s.db"))
     monkeypatch.delenv("GRAPHBRICK_LOG", raising=False)
+    monkeypatch.setattr(server, "_recent", {})
     server._store = None
     yield server
     server._store.close()
@@ -97,3 +98,54 @@ def test_missing_configuration_is_named(fresh, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "graphbrick.db").mkdir()  # cannot be opened as a file
     assert "--db <file> --root <project folder>" in fresh.overview()
+
+
+def test_a_repeated_call_is_marked_and_still_answered(srv):
+    srv.add_brick(title="TCP", body="byte stream", id="tcp")
+    first = srv.get_brick("tcp")
+    second = srv.get_brick("tcp")
+    assert "REPEATED" not in first
+    assert second.startswith("REPEATED CALL") and "2 times" in second and second.endswith(first)
+    assert "3 times" in srv.get_brick("tcp")
+    assert "REPEATED" not in srv.search("stream")  # another call
+
+
+def test_a_changed_answer_or_an_old_call_is_no_repeat(srv, monkeypatch):
+    srv.add_brick(title="TCP", body="byte stream", id="tcp")
+    srv.get_brick("tcp")
+    srv.add_brick(id="tcp", body="ordered byte stream")
+    assert "REPEATED" not in srv.get_brick("tcp")
+    now = server.time.monotonic()
+    monkeypatch.setattr(server.time, "monotonic", lambda: now + server.REPEAT_WINDOW + 60)
+    assert "REPEATED" not in srv.get_brick("tcp")
+
+
+def test_writing_the_same_twice_is_no_repeat(srv):
+    srv.add_brick(title="TCP", body="byte stream", id="tcp")
+    assert "REPEATED" not in srv.add_brick(title="TCP", body="byte stream", id="tcp")
+
+
+def test_repeated_calls_without_text_arguments(srv):
+    assert "REPEATED" not in srv.list_bricks()
+    assert srv.list_bricks().startswith("REPEATED CALL")  # the inner function is not part of the call
+
+
+@pytest.mark.parametrize("tool", ["search", "get_context"])
+def test_nothing_found_says_what_to_do_next(srv, tool):
+    srv.add_brick(title="TCP basics", body="byte stream", id="tcp")
+    srv.add_brick(title="Later: quic", body="datagram", id="quic", status="planned")
+    out = getattr(srv, tool)("ismeretlen")
+    assert out.startswith("Nothing found") and "ENGLISH" in out
+    assert "- tcp: TCP basics" in out and "- quic: Later: quic [planned]" in out
+    assert "do match" not in out
+    assert "do match: quic" in getattr(srv, tool)("datagram")
+    row = srv.store().conn.execute("SELECT empty, brick_ids FROM usage_log WHERE tool=?", (tool,)).fetchone()
+    assert (row["empty"], row["brick_ids"]) == (1, "")
+
+
+def test_nothing_found_in_an_empty_or_a_big_graph(srv):
+    assert "graph is empty" in srv.search("tcp")
+    for i in range(80):
+        srv.add_brick(title=f"Brick number {i} " + "x" * 40, body="b", id=f"b{i:02}")
+    out = srv.search("ismeretlen")
+    assert "more (list_bricks shows them)" in out and len(out) < server.MAX_TITLES_CHARS + 800
